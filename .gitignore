@@ -1,0 +1,10 @@
+node-cache/
+__pycache__/
+*.pem
+*.key
+*.env
+*.tar.gz
+*.zip
+mzn.sh.new
+mzn.sh.previous
+.mzn-update.*/

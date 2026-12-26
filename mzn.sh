@@ -1,0 +1,285 @@
+#!/bin/sh
+# shellcheck shell=bash
+# 原生安装及维护 Marzban Node。
+MZN_VERSION=1.0.0
+if [ "$#" = 1 ] && { [ "$1" = --version ] || [ "$1" = -V ]; }; then
+    printf 'mzn.sh v%s\n' "$MZN_VERSION"
+    exit 0
+fi
+if [ "$#" = 1 ] && { [ "$1" = --help ] || [ "$1" = -h ]; }; then
+    cat <<'HELP'
+用法：sh mzn.sh [操作] [选项]
+直接运行 sh mzn.sh 进入中文菜单，查看机器配置和节点状态。输入 0 返回或退出。
+
+  --version                   查看管理脚本版本
+  --check-update              只检查管理脚本更新
+  --update                    确认后更新按需加载版，备份旧入口
+  --repo OWNER/REPO [--ref REF]  可选，放在操作之前，默认 BzKuro/mzn-sh 的 main
+  --menu                      打开交互菜单
+  --install                   安装原生 Marzban Node
+  --preflight                 检查资源、监听地址和下载连通性
+  --prepare-cache DIR         在能访问 GitHub 的 Linux 准备新装缓存和 wheels.lock
+  --cache-dir DIR             使用已下载的安装缓存
+  --target-arch amd64|arm64   指定缓存的目标架构，默认使用当前机器架构
+  --lxc                       使用 LXC 低配模式，Xray 的 GOMAXPROCS=1
+  --ipv6 | --ipv4             为新装或 --configure 指定管理端口的监听地址族
+  --status                    查看版本、端口、证书和服务状态
+  --logs                      查看最近节点日志
+  --start | --stop            启动或停止节点
+  --restart                   重启节点并检查管理端口
+  --autostart on|off          开启或关闭开机自启，也可用于 --install
+  --debug on|off              开启或关闭调试日志，也可用于 --install
+  --settings                  按项编辑监听、端口、入站 Tag 和证书，保存后应用
+  --configure                 修改监听地址族、端口、入站 Tag、DEBUG 或面板证书
+  --set-panel-cert [PEM路径]   单独更换面板证书
+  --upgrade-node [版本]        更新 Node，缺省为 GitHub 最新正式版
+  --upgrade-xray [版本]        更新 Xray，缺省为 GitHub 最新正式版
+  --rollback [node|xray|config] 恢复该项的上一个版本
+  --backup                    备份节点配置、证书、服务文件和状态
+  --uninstall                 确认并备份后卸载本脚本安装的节点
+  --tune [custom]             自动选档或交互设置 Xray 内存和 CPU 参数
+  --bbr [on|off]              启用 BBR 或恢复本脚本记录的原参数
+  --swap on|off               开关本脚本管理的 512 MiB Swap 文件
+
+IPv6 LXC：sh mzn.sh --install --lxc --ipv6
+新装缓存可放同名 Node 源码、Xray ZIP、独立 Python 压缩包及 wheels/。
+HELP
+    exit 0
+fi
+if [ -z "${BASH_VERSION:-}" ]; then
+    if [ -x /bin/bash ]; then
+        exec /bin/bash -- "$0" "$@"
+    fi
+    bootstrap_bash=1
+    for arg do
+        case "$arg" in --preflight|--prepare-cache) bootstrap_bash=0 ;; esac
+    done
+    if [ "$bootstrap_bash" = 1 ] && [ -x /sbin/apk ] && [ "$(id -u)" = 0 ] && [ -t 0 ]; then
+        /sbin/apk add --no-cache bash || exit 1
+        exec /bin/bash -- "$0" "$@"
+    fi
+    printf '%s\n' '请在交互式终端以 root 运行，或先安装 bash。' >&2
+    exit 1
+fi
+set -Eeuo pipefail
+umask 077
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+if (( BASH_VERSINFO[0] < 4 )); then printf "需要 Bash 4 或更高版本。\n" >&2; exit 1; fi
+if (( BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4 )); then set +u; fi
+
+die() { printf '错误：%s\n' "$*" >&2; exit 1; }
+warn() { printf '提示：%s\n' "$*" >&2; }
+
+declare -Ar mzn_hash=(
+    [downloads]=c88515a7bdfb4ffb9588b102206645ef64153d10a98fe01a433b63083257f9db
+    [install]=283b275d599e50ad6f8bab60bca21b3f34fda2fe1c61e43b22e74adcdab5c725
+    [lifecycle]=bb507634360db0045d2da8cd44dc50d484c6c72f83ae554fcbe32b4d46189a21
+    [machine]=e702693f0b55372b9937c4deb2bf7fcb8a7b0d2bef470f2b7e6b55ec088af672
+    [main]=1b6a6ebc81949fb51b8f5a6d64851722365b7ccbf6cd64d9bad479b711bcd278
+    [menu]=bc638f38f93bc4309e068d13c2e6e08f61eedfdd64993591f3e635d88eaeaf98
+    [network]=cabe87c3368112a8c11f759dd3ff8eeae3be72d18d5dacb91ee801eccfb395f2
+    [packages-apk]=07189dc383cd303c49135c6ee39edefe94e03a0b7566bdcd1f6317377ce7876c
+    [packages-apt]=01cf45fd5aa53a60deabdd0b5d2fb521fffe6b9e458f9ef68b64a7475aee4c75
+    [packages-other]=6899c714a076f07a83c3095671d70fa2154e08d5c397de80787a4269e7a52f6c
+    [runtime]=fd006c8a2a6cb2c4990f100e77c6f054f83fd705354067c4846523b9d6e58ffd
+    [services]=1fba9ad81c650326a6c5624bc05d87dfff048a7f79cf80b10f645840f75e16b9
+    [settings]=7152eb61ede8cc8009639bb46618730fa401920fa9d45002609e5a808947ada7
+    [upgrade]=05a456b465699000f78f1b50352fea73b718cbbaebbc87aa0c36935edfab5af8
+    [wheels]=b3917f12f5786d43270c9ec8263044c9d784900ab0c2d98f12764a2930543f04
+)
+# 使用入口内固定的模块摘要。远端更新时，旧入口只接受它对应的版本。
+mzn_repo=${MZN_REPO:-}
+mzn_ref=${MZN_REF:-}
+while (( $# )); do
+    case "$1" in
+        --repo|--ref)
+            [[ $# -gt 1 && $2 != --* ]] || die "$1 缺少参数。"
+            if [[ $1 == --repo ]]; then mzn_repo=$2; else mzn_ref=$2; fi
+            shift 2
+            ;;
+        *) break ;;
+    esac
+done
+if [[ $mzn_repo && ! $mzn_ref ]]; then mzn_ref=main; fi
+if [[ $# == 1 && ( $1 == --help || $1 == -h ) ]]; then exec /bin/bash -- "$0" --help; fi
+
+mzn_root=$(cd -- "$(dirname -- "$0")" && pwd -P)
+if (( EUID == 0 )); then
+    mzn_cache=/var/cache/mzn
+else
+    mzn_cache=${XDG_CACHE_HOME:-$HOME/.cache}/mzn
+fi
+command -v sha256sum >/dev/null || die '需要 sha256sum 来校验模块。'
+
+mzn_verify() {
+    local sum
+    [[ -f $1 && ! -L $1 ]] || return 1
+    sum=$(sha256sum <"$1") || return 1
+    [[ ${sum%% *} == "$2" ]]
+}
+
+mzn_fetch() {
+    local url=$1 destination=$2
+    if command -v curl >/dev/null; then
+        curl -fsSL --proto '=https' --proto-redir '=https' --retry 2 --connect-timeout 8 \
+            --max-time 35 --output "$destination" "$url"
+    elif command -v wget >/dev/null; then
+        wget -q -T 30 -O "$destination" "$url"
+    else
+        warn '在线加载需要 curl 或 wget。也可以将整个仓库传到本机。'
+        return 1
+    fi
+}
+
+mzn_origin() {
+    if [[ ${mzn_origin_ready:-} == yes ]]; then return; fi
+    mkdir -p -- "$mzn_cache"
+    [[ -d $mzn_cache && -O $mzn_cache && ! -L $mzn_cache ]] || die "缓存目录属主异常或是符号链接：$mzn_cache"
+    chmod 0700 "$mzn_cache"
+    mzn_saved_repo=
+    mzn_saved_ref=
+    if [[ -f $mzn_cache/source && -O $mzn_cache/source && ! -L $mzn_cache/source ]]; then
+        read -r mzn_saved_repo mzn_saved_ref <"$mzn_cache/source" || true
+    fi
+    mzn_repo=${mzn_repo:-${mzn_saved_repo:-BzKuro/mzn-sh}}
+    mzn_ref=${mzn_ref:-${mzn_saved_ref:-main}}
+    [[ $mzn_repo =~ ^[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+$ && $mzn_repo != */.. && $mzn_repo != */. ]] ||
+        die '仓库名无效。请使用 --repo 用户名/仓库名。'
+    [[ $mzn_ref =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ && $mzn_ref != *..* ]] ||
+        die '请指定分支名、标签或提交号（支持字母、数字、点、下划线和短横线）。'
+    mzn_base="https://raw.githubusercontent.com/$mzn_repo/$mzn_ref"
+    mzn_origin_ready=yes
+}
+
+mzn_remember() {
+    local tmp
+    if [[ $mzn_repo != "$mzn_saved_repo" || $mzn_ref != "$mzn_saved_ref" ]]; then
+        tmp=$(mktemp "$mzn_cache/.source.XXXXXX")
+        printf '%s %s\n' "$mzn_repo" "$mzn_ref" >"$tmp"
+        mv -fT -- "$tmp" "$mzn_cache/source"
+        mzn_saved_repo=$mzn_repo
+        mzn_saved_ref=$mzn_ref
+    fi
+}
+
+mzn_cache_module() {
+    local name=$1 expected=$2 tmp
+    mzn_file=$mzn_cache/$name-$expected.sh
+    if ! mzn_verify "$mzn_file" "$expected"; then
+        printf '加载模块 %s …\n' "$name" >&2
+        tmp=$(mktemp "$mzn_cache/.fetch.XXXXXX")
+        if ! mzn_fetch "$mzn_base/lib/$name.sh" "$tmp" || ! mzn_verify "$tmp" "$expected"; then
+            rm -f -- "$tmp"
+            die "模块 $name 下载或校验失败。请核对 $mzn_repo@$mzn_ref 的连通性与版本，或运行 sh mzn.sh --update。"
+        fi
+        mv -fT -- "$tmp" "$mzn_file"
+    fi
+}
+
+mzn_resolve() {
+    local name=$1 expected=${mzn_hash[$1]}
+    mzn_file=$mzn_root/lib/$name.sh
+    if [[ -e $mzn_file || -L $mzn_file ]]; then
+        mzn_verify "$mzn_file" "$expected" || die "本地模块 $name 校验失败，请同步同一版本的入口和 lib 目录。"
+        return
+    fi
+    mzn_origin
+    mzn_cache_module "$name" "$expected"
+    mzn_remember
+}
+
+mzn_origin_ready=no
+export MZN_REPO=$mzn_repo MZN_REF=$mzn_ref
+mzn_load() {
+    local module
+    for module in "$@"; do
+        mzn_resolve "$module"
+        # shellcheck disable=SC1090
+        . "$mzn_file"
+    done
+}
+
+# 随入口分发，旧模块暂时不可用时仍能独立更新。
+mzn_update() (
+    local mode=$1 entry=$mzn_root/${0##*/} work next digest label current version line name
+    local -A pins=()
+    [[ -f $entry && ! -L $entry ]] || die '请通过入口文件的真实路径运行更新。'
+    if [[ $mode == --update ]]; then
+        [[ ! -e $mzn_root/lib/main.sh && ! -e $mzn_root/.git ]] ||
+            die '这是完整源码目录。请同步整个版本，在 Git 工作区可运行 git pull --ff-only。'
+        [[ -O $entry && -w $mzn_root ]] || die '请使用入口文件所有者的账号，并确保所在目录可写。'
+    fi
+    mzn_origin
+    current=$(sha256sum <"$entry")
+    printf '当前 mzn.sh v%s  ·  更新源 %s@%s\n' "$MZN_VERSION" "$mzn_repo" "$mzn_ref"
+    if [[ $mode == --update ]]; then
+        work=$(mktemp -d "$mzn_root/.mzn-update.XXXXXX")
+    else
+        work=$(mktemp -d "$mzn_cache/.mzn-update.XXXXXX")
+    fi
+    trap 'rm -rf -- "$work"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    mzn_fetch "$mzn_base/mzn.sh.sha256" "$work/checksum" || die '获取脚本校验值失败，原入口保持不变。'
+    read -r digest label <"$work/checksum" || die '校验文件不完整。'
+    [[ $digest =~ ^[0-9a-f]{64}$ && $label == mzn.sh ]] || die '校验文件格式异常。'
+    if [[ ${current%% *} == "$digest" ]]; then
+        if [[ $mode == --update ]]; then mzn_remember; fi
+        printf '本地入口与更新源一致。\n'
+        exit 0
+    fi
+    next=$work/mzn.sh
+    mzn_fetch "$mzn_base/mzn.sh" "$next" && mzn_verify "$next" "$digest" &&
+        /bin/bash -n -- "$next" || die '新入口下载、校验或语法检查失败，原入口保持不变。'
+    version=$(sed -n 's/^MZN_VERSION=//p' "$next")
+    [[ $version =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]] || die '无法识别远端脚本版本。'
+    printf '远端 mzn.sh v%s  ·  SHA-256 %s\n' "$version" "$digest"
+    if [[ $mode == --check-update ]]; then
+        printf '入口内容有变化。按需加载版可运行 sh mzn.sh --update。\n'
+        exit 0
+    fi
+    [[ -t 0 ]] || die '更新须在交互式终端中确认。'
+    printf '确认信任以上来源并替换管理脚本？节点和 Xray 继续运行。[y/N]：'
+    IFS= read -r answer || exit 1
+    if [[ $answer != [Yy] ]]; then printf '已取消更新。\n'; exit 0; fi
+
+    # 按文本读取候选入口内的摘要。在切换之前准备菜单和之前用过的模块。
+    while IFS= read -r line; do
+        if [[ $line =~ ^[[:space:]]+\[([a-z][a-z0-9-]*)\]=([a-f0-9]{64})$ ]]; then
+            pins[${BASH_REMATCH[1]}]=${BASH_REMATCH[2]}
+        fi
+    done <"$next"
+    for name in main machine menu; do
+        [[ -n ${pins[$name]:-} ]] || die "缺少必要模块 $name 的校验值。"
+    done
+    for name in "${!pins[@]}"; do
+        case "$name" in
+            main|machine|menu) ;;
+            *) compgen -G "$mzn_cache/$name-*.sh" >/dev/null || continue ;;
+        esac
+        mzn_cache_module "$name" "${pins[$name]}"
+        /bin/bash -n -- "$mzn_file" || die "模块 $name 语法检查失败。"
+    done
+    if [[ -e $entry.previous || -L $entry.previous ]]; then
+        [[ -f $entry.previous && -O $entry.previous && ! -L $entry.previous ]] &&
+            grep -q '^MZN_VERSION=' "$entry.previous" || die "请先检查已有的 $entry.previous 文件。"
+    fi
+    mzn_verify "$entry" "${current%% *}" || die '入口已被其他进程修改，已停止更新。'
+    cp -p -- "$entry" "$work/previous"
+    chmod 0755 "$next"
+    mzn_remember
+    mv -fT -- "$work/previous" "$entry.previous"
+    mv -fT -- "$next" "$entry"
+    printf '已更新到 v%s，旧入口保存在 %s.previous。\n' "$version" "$entry"
+)
+
+if [[ ${1:-} == --update || ${1:-} == --check-update ]]; then
+    [[ $# == 1 ]] || die '请单独执行脚本更新命令。'
+    mzn_update "$1"
+    exit 0
+fi
+
+
+mzn_resolve main
+# shellcheck disable=SC1090
+. "$mzn_file"
