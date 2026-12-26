@@ -1,7 +1,7 @@
 #!/bin/sh
 # shellcheck shell=bash
-# 原生安装及维护 Marzban Node。
-MZN_VERSION=1.1.0
+# 低配 VPS 原生 Marzban Node 与 Realm 中转管理工具。
+MZN_VERSION=1.2.0
 if [ "$#" = 1 ] && { [ "$1" = --version ] || [ "$1" = -V ]; }; then
     printf 'mzn.sh v%s\n' "$MZN_VERSION"
     exit 0
@@ -16,6 +16,8 @@ if [ "$#" = 1 ] && { [ "$1" = --help ] || [ "$1" = -h ]; }; then
   --update                    确认后更新按需加载版，备份旧入口
   --repo OWNER/REPO [--ref REF]  可选，放在操作之前，默认 BzKuro/mzn-sh 的 main
   --menu                      打开交互菜单
+  --relay [操作]               独立 Realm Slim 中转管理（默认菜单）
+  --relay help                 查看规则、安装和维护命令
   --panel [--list]            面板宿主机接入纯 IPv6 节点，--list 只列出转发
   --panel --help              指定面板容器或原生运行模式
   --install                   安装原生 Marzban Node
@@ -77,12 +79,13 @@ declare -Ar mzn_hash=(
     [install]=283b275d599e50ad6f8bab60bca21b3f34fda2fe1c61e43b22e74adcdab5c725
     [lifecycle]=bb507634360db0045d2da8cd44dc50d484c6c72f83ae554fcbe32b4d46189a21
     [machine]=e702693f0b55372b9937c4deb2bf7fcb8a7b0d2bef470f2b7e6b55ec088af672
-    [main]=1b6a6ebc81949fb51b8f5a6d64851722365b7ccbf6cd64d9bad479b711bcd278
-    [menu]=6363c34ef561a753a171c5997c5e8f9c13e03dc71fd5a14315fe7be92a155e0b
+    [main]=5c17f60814421bedac546160fe610150ba7e2b5e2ed6c66cff0187cea216a4a1
+    [menu]=a05195c5d06e42e61af991ad4b3a4433b9befdd56d2f78ddba62b098b9d9d5eb
     [network]=cabe87c3368112a8c11f759dd3ff8eeae3be72d18d5dacb91ee801eccfb395f2
     [packages-apk]=07189dc383cd303c49135c6ee39edefe94e03a0b7566bdcd1f6317377ce7876c
     [packages-apt]=01cf45fd5aa53a60deabdd0b5d2fb521fffe6b9e458f9ef68b64a7475aee4c75
     [packages-other]=6899c714a076f07a83c3095671d70fa2154e08d5c397de80787a4269e7a52f6c
+    [relay]=d2cddac564df41571e0e7e94f50eb80b6a5afa9ecec29e4083a03a6dc7db8d82
     [runtime]=fd006c8a2a6cb2c4990f100e77c6f054f83fd705354067c4846523b9d6e58ffd
     [services]=1fba9ad81c650326a6c5624bc05d87dfff048a7f79cf80b10f645840f75e16b9
     [settings]=7152eb61ede8cc8009639bb46618730fa401920fa9d45002609e5a808947ada7

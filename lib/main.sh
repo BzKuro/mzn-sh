@@ -1,4 +1,11 @@
 # shellcheck shell=bash
+# 独立中转入口不初始化 Node，也不获取 Node 的维护锁。
+if [[ ${1:-} == --relay ]]; then
+    shift
+    mzn_load relay
+    relay_main "$@"
+    exit 0
+fi
 readonly node_commit=607cb4d2c94019219ab91a8df5eeed1ff49b1ecf
 readonly node_baseline=v0.5.2
 readonly node_hash=e68eac0678cb5ec7eef71ef6a9d4f3e5bd125c13020a8cc69c120e1b088692e9
