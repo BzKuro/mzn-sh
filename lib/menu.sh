@@ -15,9 +15,6 @@ run_menu_action() {
 
 ask_main_action() {
     printf '  R  Realm · 独立中转管理\n'
-    if declare -F mzn_panel >/dev/null; then
-        printf '  P  面板端 · 纯 IPv6 节点接入\n'
-    fi
     if declare -F mzn_update >/dev/null; then
         if [[ -e $mzn_root/lib/main.sh || -e $mzn_root/.git ]]; then
             printf '  U  检查脚本更新     v%s（完整源码）\n' "$MZN_VERSION"
@@ -114,7 +111,6 @@ installation_menu() {
         7) choose_cache ;;
         8) prepare_from_menu ;;
         r|R) run_menu_action --relay ;;
-        p|P) run_menu_action --panel ;;
         u|U) update_from_menu ;;
         0|q|Q) exit 0 ;;
         *) warn '请选择菜单中的编号。' ;;
@@ -235,7 +231,6 @@ maintenance_menu() {
             ;;
         10) run_menu_action --uninstall ;;
         r|R) run_menu_action --relay ;;
-        p|P) run_menu_action --panel ;;
         u|U) update_from_menu ;;
         0|q|Q) exit 0 ;;
         *) warn '请选择菜单中的编号。' ;;

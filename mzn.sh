@@ -1,7 +1,7 @@
 #!/bin/sh
 # shellcheck shell=bash
 # 低配 VPS 原生 Marzban Node 与 Realm 中转管理工具。
-MZN_VERSION=1.2.0
+MZN_VERSION=1.2.1
 if [ "$#" = 1 ] && { [ "$1" = --version ] || [ "$1" = -V ]; }; then
     printf 'mzn.sh v%s\n' "$MZN_VERSION"
     exit 0
@@ -18,8 +18,6 @@ if [ "$#" = 1 ] && { [ "$1" = --help ] || [ "$1" = -h ]; }; then
   --menu                      打开交互菜单
   --relay [操作]               独立 Realm Slim 中转管理（默认菜单）
   --relay help                 查看规则、安装和维护命令
-  --panel [--list]            面板宿主机接入纯 IPv6 节点，--list 只列出转发
-  --panel --help              指定面板容器或原生运行模式
   --install                   安装原生 Marzban Node
   --preflight                 检查资源、监听地址和下载连通性
   --prepare-cache DIR         在能访问 GitHub 的 Linux 准备新装缓存和 wheels.lock
@@ -49,6 +47,10 @@ IPv6 LXC：sh mzn.sh --install --lxc --ipv6
 新装缓存可放同名 Node 源码、Xray ZIP、独立 Python 压缩包及 wheels/。
 HELP
     exit 0
+fi
+if [ "${1:-}" = --panel ]; then
+    printf '%s\n' '面板工具已独立，请在面板宿主机运行 panel/mzn-panel.sh，或单独下载 mzn-panel.sh。' >&2
+    exit 2
 fi
 if [ -z "${BASH_VERSION:-}" ]; then
     if [ -x /bin/bash ]; then
@@ -80,7 +82,7 @@ declare -Ar mzn_hash=(
     [lifecycle]=bb507634360db0045d2da8cd44dc50d484c6c72f83ae554fcbe32b4d46189a21
     [machine]=e702693f0b55372b9937c4deb2bf7fcb8a7b0d2bef470f2b7e6b55ec088af672
     [main]=5c17f60814421bedac546160fe610150ba7e2b5e2ed6c66cff0187cea216a4a1
-    [menu]=a05195c5d06e42e61af991ad4b3a4433b9befdd56d2f78ddba62b098b9d9d5eb
+    [menu]=6f4ad841c1948063e2e026542165faf763ac81aad77aebd31c054e148f2ce0f7
     [network]=cabe87c3368112a8c11f759dd3ff8eeae3be72d18d5dacb91ee801eccfb395f2
     [packages-apk]=07189dc383cd303c49135c6ee39edefe94e03a0b7566bdcd1f6317377ce7876c
     [packages-apt]=01cf45fd5aa53a60deabdd0b5d2fb521fffe6b9e458f9ef68b64a7475aee4c75
@@ -92,7 +94,6 @@ declare -Ar mzn_hash=(
     [upgrade]=05a456b465699000f78f1b50352fea73b718cbbaebbc87aa0c36935edfab5af8
     [wheels]=b3917f12f5786d43270c9ec8263044c9d784900ab0c2d98f12764a2930543f04
 )
-readonly mzn_panel_hash=7b18878350bd9897987888e0266137ef18093ce82c962ac81ba5010485df0e47
 # 使用入口内固定的模块摘要。远端更新时，旧入口只接受它对应的版本。
 mzn_repo=${MZN_REPO:-}
 mzn_ref=${MZN_REF:-}
@@ -266,14 +267,6 @@ mzn_update() (
         mzn_cache_module "$name" "${pins[$name]}"
         /bin/bash -n -- "$mzn_file" || die "模块 $name 语法检查失败。"
     done
-    if compgen -G "$mzn_cache/panel-*.py" >/dev/null; then
-        local panel_pin
-        panel_pin=$(sed -n 's/^readonly mzn_panel_hash=//p' "$next")
-        if [[ -n $panel_pin ]]; then
-            [[ $panel_pin =~ ^[a-f0-9]{64}$ ]] || die '面板模块校验值异常。'
-            mzn_cache_module panel "$panel_pin" panel/ipv6.py py
-        fi
-    fi
     if [[ -e $entry.previous || -L $entry.previous ]]; then
         [[ -f $entry.previous && -O $entry.previous && ! -L $entry.previous ]] &&
             grep -q '^MZN_VERSION=' "$entry.previous" || die "请先检查已有的 $entry.previous 文件。"
@@ -293,21 +286,6 @@ if [[ ${1:-} == --update || ${1:-} == --check-update ]]; then
     exit 0
 fi
 
-
-mzn_panel() {
-    command -v python3 >/dev/null || die '面板工具需要 Python 3.8+。'
-    mzn_file=$mzn_root/panel/ipv6.py
-    if [[ -e $mzn_file || -L $mzn_file ]]; then
-        mzn_verify "$mzn_file" "$mzn_panel_hash" || die '面板模块校验失败，请同步同一版本的入口和 panel 目录。'
-    else
-        mzn_origin
-        mzn_cache_module panel "$mzn_panel_hash" panel/ipv6.py py
-        mzn_remember
-    fi
-    exec python3 -I "$mzn_file" "$@"
-}
-
-if [[ ${1:-} == --panel ]]; then shift; mzn_panel "$@"; fi
 
 mzn_resolve main
 # shellcheck disable=SC1090

@@ -9,30 +9,30 @@
 | 位置 | 要做的事 |
 | --- | --- |
 | 纯 IPv6 节点 VPS | 用 [Node 菜单](../README.md#首次安装) 安装或检查 Node。管理端口监听选择 IPv6，核对面板证书。已正常运行的节点无需重装。 |
-| 面板所在的 Linux 宿主机 | 使用以下菜单建立管理转发。需要可达节点的 IPv6 路由、Bash 4+、Python 3.8+、systemd 和 `systemd-socket-proxyd`。 |
+| 面板所在的 Linux 宿主机 | 使用以下菜单建立管理转发。需要可达节点的 IPv6 路由、Python 3.8+、systemd 和 `systemd-socket-proxyd`。 |
 | Marzban 网页管理后台 | 在 Nodes 填写管理连接，在 Hosts 配置客户端真正使用的地址。 |
 
 支持原生面板和使用 `network_mode: host` 的 Docker 面板。在宿主机 SSH 终端执行，**请勿在面板容器内运行**。普通 bridge 容器的 `127.0.0.x` 指向容器自身。检测到此模式时脚本会阻止新增。它不会修改 Docker 网络、面板数据库、节点证书或防火墙。
 
 ## 快速开始
 
-面板机第一次用，在 root 管理的空目录执行。只下载入口和一个带 SHA-256 校验的面板模块。打开菜单不会安装 Node 或创建转发。
+面板机第一次用，在 root 管理的空目录执行。独立的 `mzn-panel.sh` 已包含面板工具的全部代码，不依赖 Node 管理脚本或其模块。打开菜单不会安装 Node 或创建转发。
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/BzKuro/mzn-sh/main/mzn.sh -o mzn.sh && sh mzn.sh --panel
+curl -fsSL https://raw.githubusercontent.com/BzKuro/mzn-sh/main/panel/mzn-panel.sh -o mzn-panel.sh && sh mzn-panel.sh
 ```
 
-已有按需加载版时，在原目录运行 `sh mzn.sh --update`，核对来源并确认。完整源码请同步整个仓库。以后直接执行 `sh mzn.sh --panel`，也可在主菜单按 `P`。修改转发需要 root 权限。
+从 v1.2.1 起，旧版的 `mzn.sh --panel` 和主菜单 `P` 已拆为独立面板工具；已有转发无需迁移或重建，新脚本会读取原有 systemd 单元与备份。以后直接执行 `sh mzn-panel.sh`。完整源码目录执行 `sh panel/mzn-panel.sh`。面板工具更新时单独下载新版替换脚本即可；如需核对完整性，可下载同目录的 `mzn-panel.sh.sha256`。修改转发需要 root 权限。
 
 ```sh
 # 只列出已有转发
-sh mzn.sh --panel --list
+sh mzn-panel.sh --list
 
 # 自动识别到多个容器时，指定实际面板容器名
-sh mzn.sh --panel --container marzban-marzban-1
+sh mzn-panel.sh --container marzban-marzban-1
 
 # 面板原生运行，机器上另装了 Docker
-sh mzn.sh --panel --native
+sh mzn-panel.sh --native
 ```
 
 ## 添加一台节点

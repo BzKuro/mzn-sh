@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Rebuild the pinned GitHub entry point and, optionally, a self-contained script."""
+"""Rebuild independent Node and Panel entry points; optionally bundle Node modules."""
 import argparse
 import hashlib
+import re
 from pathlib import Path
 import shlex
 import subprocess
@@ -32,7 +33,7 @@ def write_script(path, text):
 
 def build():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--standalone", type=Path, help="Also write a standalone script outside the repository")
+    parser.add_argument("--standalone", type=Path, help="Also write a standalone Node/Realm script outside the repository")
     args = parser.parse_args()
     entry = (TOOLS / "entry.sh").read_text(encoding="utf-8")
     panel = (ROOT / "panel/ipv6.py").read_bytes()
@@ -43,7 +44,7 @@ def build():
         syntax_check(path)
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         pins.append(f"    [{name}]={digest}")
-    pins.extend([")", "readonly mzn_panel_hash=" + hashlib.sha256(panel).hexdigest() + "\n"])
+    pins.extend([")", ""])
     flags = (
         "  --check-update              只检查管理脚本更新\n"
         "  --update                    确认后更新按需加载版，备份旧入口\n"
@@ -59,17 +60,33 @@ def build():
     digest = hashlib.sha256((ROOT / "mzn.sh").read_bytes()).hexdigest()
     (ROOT / "mzn.sh.sha256").write_text(f"{digest}  mzn.sh\n", encoding="ascii")
 
+    # Panel has its own portable shell entry and requires no Node modules.
+    # The Python source is the sole implementation; the generated wrapper is offline.
+    version = re.search(r"^MZN_VERSION=([0-9.]+)$", entry, re.M)
+    if version is None:
+        raise RuntimeError("Missing MZN_VERSION")
+    panel_entry = (
+        "#!/bin/sh\n"
+        "# Marzban 面板宿主机 IPv6 接入管理；独立于 Node。\n"
+        "MZN_PANEL_VERSION=" + version.group(1) + "\n"
+        'if [ "$#" = 1 ] && { [ "$1" = --version ] || [ "$1" = -V ]; }; then\n'
+        "    printf 'mzn-panel.sh v%s\\n' \"$MZN_PANEL_VERSION\"\n"
+        '    exit 0\n'
+        'fi\n'
+        "command -v python3 >/dev/null 2>&1 || { printf '%s\\n' '面板工具需要 Python 3.8+。' >&2; exit 1; }\n"
+        'exec python3 -I -c ' + shlex.quote(panel.decode("utf-8")) + ' "$@"\n'
+    )
+    panel_path = ROOT / "panel/mzn-panel.sh"
+    write_script(panel_path, panel_entry)
+    digest = hashlib.sha256(panel_path.read_bytes()).hexdigest()
+    panel_path.with_suffix(".sh.sha256").write_text(f"{digest}  mzn-panel.sh\n", encoding="ascii")
+
     if args.standalone:
         path = args.standalone.resolve()
         if ROOT in path.parents:
             parser.error("Choose an output path outside the repository.")
         # All modules except the two dispatchers contain functions only.
-        panel_entry = (
-            'mzn_panel() { command -v python3 >/dev/null || die "面板工具需要 Python 3.8+。"\n'
-            '    exec python3 -I -c ' + shlex.quote(panel.decode("utf-8")) + ' "$@"\n}\n'
-            'if [[ ${1:-} == --panel ]]; then shift; mzn_panel "$@"; fi\n'
-        )
-        code = [entry, panel_entry, "mzn_load() { :; }\n"]
+        code = [entry, "mzn_load() { :; }\n"]
         for name in list(modules):
             if name not in ("main", "install"):
                 code.append(modules[name].read_text(encoding="utf-8"))

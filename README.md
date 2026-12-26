@@ -1,28 +1,50 @@
 # mzn.sh
 
-面向低配 Linux VPS 的模块化中文管理工具：安装、配置、升级和卸载原生 [Marzban Node](https://github.com/Gozargah/Marzban-node)，以及独立的 [Realm Slim 中转](relay/README.md)。首次启动只下载首页需要的 3 个模块。已有同路径旧版原生节点会直接进入维护菜单。Docker 节点与面板由原部署工具维护。
+面向低配 Linux VPS 的模块化中文管理工具：安装、配置、升级和卸载原生 [Marzban Node](https://github.com/Gozargah/Marzban-node)，以及独立的 [Realm Slim 中转](relay/README.md)。首次启动只下载首页需要的 3 个模块。已有同路径旧版原生节点会直接进入维护菜单。Docker 节点与面板本体由原部署工具维护。
 
 **独立中转**：主菜单按 `R`，或运行 `sh mzn.sh --relay`。可单独安装 Realm，也可与已有 Node 并存；支持 IPv4/IPv6/域名目标、TCP/UDP、规则冲突检查、离线缓存和独立启停/回滚。详见 [中转说明及 IPv6 → IIJ 实验](relay/README.md)。
 
-**面板接入纯 IPv6 节点** 请看 [IPv6 接入说明和多节点示例](panel/README.md)。面板宿主机有 IPv6 但添加节点报 `[Errno -9]` 时，可用 `sh mzn.sh --panel` 或主菜单 `P`。每台节点分配不同的本机回环地址，可复用 `62050/62051`。面板端只按需加载一个模块。
+**面板端工具独立部署**：面板宿主机添加纯 IPv6 节点报 `[Errno -9]` 时，仅下载并运行 [panel/mzn-panel.sh](panel/mzn-panel.sh)，无需安装 Node 管理脚本。每台节点分配不同的本机回环地址，可复用 `62050/62051`。详见 [IPv6 接入说明和多节点示例](panel/README.md)。
 
 **面板在线，VLESS 订阅却少了节点？** 使用本机转发时，脚本里输入 `2001:db8::20`，Nodes 填分配的 `127.0.0.x`。在 **Hosts → Address** 填公网 IPv6 时要加英文方括号，例如 `[2001:db8::20]`。详见 [VLESS 订阅的 IPv6 填法](panel/README.md#vless-订阅的-ipv6-填法)。
 
 ## 快速开始
 
-在节点 VPS 的 root SSH 终端，进入一个由 root 管理的空目录，执行下面一行。命令只下载管理入口并打开菜单，安装 Node 需要在菜单中确认。
+在对应服务器的 root SSH 终端中执行所需命令。两套脚本完全独立，无需同时下载；一键命令只打开各自的交互菜单，安装或修改服务需在菜单中确认。
+
+### Node 端：节点 VPS
+
+安装、维护原生 Node 和 Xray，也可管理独立 Realm 中转。
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/BzKuro/mzn-sh/main/mzn.sh -o mzn.sh && sh mzn.sh
 ```
 
-如果机器仅有 wget，可执行下面一行。
+仅有 wget 时：
 
 ```sh
 wget -O mzn.sh https://raw.githubusercontent.com/BzKuro/mzn-sh/main/mzn.sh && sh mzn.sh
 ```
 
-以后在同一目录运行 `sh mzn.sh`。入口会重新调用自身处理菜单操作，请将文件保存在磁盘上。需要更新管理工具时按 `U`，已有配置和节点服务保持原样。已安装的节点无需重复安装。
+以后在同一目录执行 `sh mzn.sh`。需要更新管理工具时按 `U`，已有配置和节点服务保持不变。
+
+### Panel 端：面板宿主机
+
+独立管理纯 IPv6 节点的本地 IPv4 回环转发。已有面板可直连的节点无需使用此工具。
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/BzKuro/mzn-sh/main/panel/mzn-panel.sh -o mzn-panel.sh && sh mzn-panel.sh
+```
+
+仅有 wget 时：
+
+```sh
+wget -O mzn-panel.sh https://raw.githubusercontent.com/BzKuro/mzn-sh/main/panel/mzn-panel.sh && sh mzn-panel.sh
+```
+
+以后在同一目录执行 `sh mzn-panel.sh`。更新时单独下载并替换此脚本即可，既有转发无需重建。需要 Python 3.8+ 和 systemd；支持原生面板和 Docker host 网络。详见 [Panel 端说明](panel/README.md)。
+
+两端脚本应分别保存在各自服务器的 root 管理目录。
 
 ## 菜单
 
@@ -41,7 +63,6 @@ wget -O mzn.sh https://raw.githubusercontent.com/BzKuro/mzn-sh/main/mzn.sh && sh
 | `9` | — | 环境预检 |
 | `10` | — | 卸载 |
 | `R` | [Realm 中转管理](relay/README.md) | [Realm 中转管理](relay/README.md) |
-| `P` | [面板端 IPv6 接入](panel/README.md) | [面板端 IPv6 接入](panel/README.md) |
 | `U` | 检查管理脚本更新 | 检查管理脚本更新 |
 | `0` | 退出 | 退出 |
 
@@ -111,13 +132,13 @@ python3 -m pip download --only-binary=:all: --require-hashes --no-deps -r node-c
 
 ## 维护源码
 
-在 `lib/` 中修改节点模块，`lib/relay.sh` 为独立中转模块，在 `panel/ipv6.py` 中维护面板转发，在 `tools/` 中修改入口、加载器和更新逻辑。发布时在 `tools/entry.sh` 中调整 `MZN_VERSION`，保留 LF 换行。在仓库根目录运行下方命令，将源码、生成的 `mzn.sh` 和 `mzn.sh.sha256` 一起提交。
+在 `lib/` 中修改节点模块，`lib/relay.sh` 为独立中转模块，在 `panel/ipv6.py` 中维护面板转发，在 `tools/` 中修改入口、加载器和更新逻辑。发布时在 `tools/entry.sh` 中调整 `MZN_VERSION`，保留 LF 换行。在仓库根目录运行下方命令，将源码与生成的 `mzn.sh`、`mzn.sh.sha256`、`panel/mzn-panel.sh` 和 `panel/mzn-panel.sh.sha256` 一起提交。两个入口互不依赖。
 
 ```sh
 python3 tools/build.py
 ```
 
-可选生成不需要在线下载脚本模块的单文件版。输出路径应在仓库外，单文件版手动替换更新。
+可选生成不需要在线下载脚本模块的 Node/Realm 单文件版。输出路径应在仓库外，单文件版手动替换更新。Panel 入口始终是独立单文件，不会被嵌入 Node 单文件版。
 
 ```sh
 python3 tools/build.py --standalone ../dist/mzn.sh

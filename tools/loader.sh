@@ -112,21 +112,6 @@ mzn_load() {
 
 # INSERT_UPDATER
 
-mzn_panel() {
-    command -v python3 >/dev/null || die '面板工具需要 Python 3.8+。'
-    mzn_file=$mzn_root/panel/ipv6.py
-    if [[ -e $mzn_file || -L $mzn_file ]]; then
-        mzn_verify "$mzn_file" "$mzn_panel_hash" || die '面板模块校验失败，请同步同一版本的入口和 panel 目录。'
-    else
-        mzn_origin
-        mzn_cache_module panel "$mzn_panel_hash" panel/ipv6.py py
-        mzn_remember
-    fi
-    exec python3 -I "$mzn_file" "$@"
-}
-
-if [[ ${1:-} == --panel ]]; then shift; mzn_panel "$@"; fi
-
 mzn_resolve main
 # shellcheck disable=SC1090
 . "$mzn_file"

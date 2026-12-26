@@ -443,7 +443,7 @@ GUIDE = """
      在面板宿主机运行此菜单，选 1 输入节点 IPv6，按 2 查看填写值。
   3  Nodes 的 Address 填分配的 127.0.0.x，两端口按提示填写。
      每台节点用不同回环地址，可复用 62050、62051，已有转发无需重建。
-  4  关闭「添加为新主机」。Hosts 写节点公网 IPv6 或解析到它的 AAAA 域名，
+  4  关闭「添加为新主机」。Hosts 写带英文方括号的公网 IPv6（如 [2001:db8::20]）或 AAAA 域名，
      使用实际代理入站端口。客户端需能访问 IPv6。请勿将回环地址发到订阅。
   5  面板保存并下发配置后选 3 检测。管理转发不会为客户端提供 IPv6 网络。
   详情见仓库 panel/README.md。
@@ -557,7 +557,7 @@ def main():
     os.umask(0o077)
     socket.setdefaulttimeout(5)
     os.environ["PATH"] = ENV["PATH"] = "/usr/sbin:/usr/bin:/sbin:/bin"
-    parser = argparse.ArgumentParser(prog="sh mzn.sh --panel", description="面板宿主机 · 纯 IPv6 节点接入")
+    parser = argparse.ArgumentParser(prog="sh mzn-panel.sh", description="面板宿主机 · 纯 IPv6 节点接入")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--container", help="指定 Marzban 面板容器名")
     group.add_argument("--native", action="store_true", help="确认面板原生运行在本机")
@@ -566,7 +566,7 @@ def main():
     if args.list:
         show(args)
         return
-    require(sys.stdin.isatty(), "请在交互终端运行，或用 --panel --list 只读查看。")
+    require(sys.stdin.isatty(), "请在交互终端运行，或用 --list 只读查看。")
     while True:
         items = show(args)
         try:
@@ -575,7 +575,7 @@ def main():
   3  检测 REST / API       4  修改目标 IPv6
   5  启停与开机自启        6  删除转发
   7  接管旧模板            8  IPv6 接入说明
-  0  返回""")
+  0  退出""")
             cmd = input("选择操作：").strip()
             if cmd.lower() in ("0", "q", ""):
                 return
