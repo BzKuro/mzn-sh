@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 from pathlib import Path
+import shlex
 import subprocess
 import tempfile
 
@@ -34,13 +35,15 @@ def build():
     parser.add_argument("--standalone", type=Path, help="Also write a standalone script outside the repository")
     args = parser.parse_args()
     entry = (TOOLS / "entry.sh").read_text(encoding="utf-8")
+    panel = (ROOT / "panel/ipv6.py").read_bytes()
+    compile(panel, "panel/ipv6.py", "exec")
     modules = {p.stem: p for p in sorted(LIB.glob("*.sh"))}
     pins = ["declare -Ar mzn_hash=("]
     for name, path in modules.items():
         syntax_check(path)
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         pins.append(f"    [{name}]={digest}")
-    pins.append(")\n")
+    pins.extend([")", "readonly mzn_panel_hash=" + hashlib.sha256(panel).hexdigest() + "\n"])
     flags = (
         "  --check-update              只检查管理脚本更新\n"
         "  --update                    确认后更新按需加载版，备份旧入口\n"
@@ -61,7 +64,12 @@ def build():
         if ROOT in path.parents:
             parser.error("Choose an output path outside the repository.")
         # All modules except the two dispatchers contain functions only.
-        code = [entry, "mzn_load() { :; }\n"]
+        panel_entry = (
+            'mzn_panel() { command -v python3 >/dev/null || die "面板工具需要 Python 3.8+。"\n'
+            '    exec python3 -I -c ' + shlex.quote(panel.decode("utf-8")) + ' "$@"\n}\n'
+            'if [[ ${1:-} == --panel ]]; then shift; mzn_panel "$@"; fi\n'
+        )
+        code = [entry, panel_entry, "mzn_load() { :; }\n"]
         for name in list(modules):
             if name not in ("main", "install"):
                 code.append(modules[name].read_text(encoding="utf-8"))

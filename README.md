@@ -2,6 +2,8 @@
 
 在 Linux VPS 上用中文菜单安装、配置、升级和卸载原生 [Marzban Node](https://github.com/Gozargah/Marzban-node)。首次启动只下载首页需要的 3 个模块。已有同路径旧版原生节点会直接进入维护菜单。Docker 节点与面板由原部署工具维护。
 
+**面板接入纯 IPv6 节点** 请看 [IPv6 接入说明和多节点示例](panel/README.md)。面板宿主机有 IPv6 但添加节点报 `[Errno -9]` 时，可用 `sh mzn.sh --panel` 或主菜单 `P`。每台节点分配不同的本机回环地址，可复用 `62050/62051`。面板端只按需加载一个模块。
+
 ## 快速开始
 
 在节点 VPS 的 root SSH 终端，进入一个由 root 管理的空目录，执行下面一行。命令只下载管理入口并打开菜单，安装 Node 需要在菜单中确认。
@@ -34,6 +36,7 @@ wget -O mzn.sh https://raw.githubusercontent.com/BzKuro/mzn-sh/main/mzn.sh && sh
 | `8` | 准备安装包缓存 | 备份 |
 | `9` | — | 环境预检 |
 | `10` | — | 卸载 |
+| `P` | [面板端 IPv6 接入](panel/README.md) | [面板端 IPv6 接入](panel/README.md) |
 | `U` | 检查管理脚本更新 | 检查管理脚本更新 |
 | `0` | 退出 | 退出 |
 
@@ -103,7 +106,7 @@ python3 -m pip download --only-binary=:all: --require-hashes --no-deps -r node-c
 
 ## 维护源码
 
-在 `lib/` 中修改功能模块，在 `tools/` 中修改入口、加载器和更新逻辑。发布时在 `tools/entry.sh` 中调整 `MZN_VERSION`，保留 LF 换行。在仓库根目录运行下方命令，将源码、生成的 `mzn.sh` 和 `mzn.sh.sha256` 一起提交。
+在 `lib/` 中修改节点模块，在 `panel/ipv6.py` 中维护面板转发，在 `tools/` 中修改入口、加载器和更新逻辑。发布时在 `tools/entry.sh` 中调整 `MZN_VERSION`，保留 LF 换行。在仓库根目录运行下方命令，将源码、生成的 `mzn.sh` 和 `mzn.sh.sha256` 一起提交。
 
 ```sh
 python3 tools/build.py

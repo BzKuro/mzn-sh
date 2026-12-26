@@ -14,6 +14,9 @@ run_menu_action() {
 }
 
 ask_main_action() {
+    if declare -F mzn_panel >/dev/null; then
+        printf '  P  面板端 · 纯 IPv6 节点接入\n'
+    fi
     if declare -F mzn_update >/dev/null; then
         if [[ -e $mzn_root/lib/main.sh || -e $mzn_root/.git ]]; then
             printf '  U  检查脚本更新     v%s（完整源码）\n' "$MZN_VERSION"
@@ -109,6 +112,7 @@ installation_menu() {
         6) debug_option=$(opposite "$debug_option") ;;
         7) choose_cache ;;
         8) prepare_from_menu ;;
+        p|P) run_menu_action --panel ;;
         u|U) update_from_menu ;;
         0|q|Q) exit 0 ;;
         *) warn '请选择菜单中的编号。' ;;
@@ -228,6 +232,7 @@ maintenance_menu() {
             run_menu_action --preflight "${checks[@]}"
             ;;
         10) run_menu_action --uninstall ;;
+        p|P) run_menu_action --panel ;;
         u|U) update_from_menu ;;
         0|q|Q) exit 0 ;;
         *) warn '请选择菜单中的编号。' ;;

@@ -1,7 +1,7 @@
 #!/bin/sh
 # shellcheck shell=bash
 # 原生安装及维护 Marzban Node。
-MZN_VERSION=1.0.0
+MZN_VERSION=1.1.0
 if [ "$#" = 1 ] && { [ "$1" = --version ] || [ "$1" = -V ]; }; then
     printf 'mzn.sh v%s\n' "$MZN_VERSION"
     exit 0
@@ -13,6 +13,8 @@ if [ "$#" = 1 ] && { [ "$1" = --help ] || [ "$1" = -h ]; }; then
 
   --version                   查看管理脚本版本
   --menu                      打开交互菜单
+  --panel [--list]            面板宿主机接入纯 IPv6 节点，--list 只列出转发
+  --panel --help              指定面板容器或原生运行模式
   --install                   安装原生 Marzban Node
   --preflight                 检查资源、监听地址和下载连通性
   --prepare-cache DIR         在能访问 GitHub 的 Linux 准备新装缓存和 wheels.lock

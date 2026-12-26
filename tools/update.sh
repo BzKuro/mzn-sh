@@ -59,6 +59,14 @@ mzn_update() (
         mzn_cache_module "$name" "${pins[$name]}"
         /bin/bash -n -- "$mzn_file" || die "模块 $name 语法检查失败。"
     done
+    if compgen -G "$mzn_cache/panel-*.py" >/dev/null; then
+        local panel_pin
+        panel_pin=$(sed -n 's/^readonly mzn_panel_hash=//p' "$next")
+        if [[ -n $panel_pin ]]; then
+            [[ $panel_pin =~ ^[a-f0-9]{64}$ ]] || die '面板模块校验值异常。'
+            mzn_cache_module panel "$panel_pin" panel/ipv6.py py
+        fi
+    fi
     if [[ -e $entry.previous || -L $entry.previous ]]; then
         [[ -f $entry.previous && -O $entry.previous && ! -L $entry.previous ]] &&
             grep -q '^MZN_VERSION=' "$entry.previous" || die "请先检查已有的 $entry.previous 文件。"
