@@ -109,6 +109,7 @@ relay_ipv6() {
 }
 relay_host() {
     local host=$1 item
+    [[ $host != *[[:cntrl:]]* ]] || return 1
     relay_ipv4 "$host" || relay_ipv6 "$host" || {
         [[ ${#host} -le 253 && $host != *..* && $host != .* && $host != *. && ! $host =~ ^[0-9.]+$ ]] || return 1
         local -a labels=()
@@ -130,9 +131,10 @@ relay_unbracket() {
     if [[ $host == \[*\] ]]; then host=${host:1:${#host}-2}; fi
     printf '%s' "$host"
 }
-relay_rows() { tail -n +3 -- "$1"; }
+# awk also terminates a final record without LF for all read loops.
+relay_rows() { awk 'NR>2 {print}' "$1"; }
 relay_count() { awk -F '\t' 'NR>2 && $2==1 {n++} END {print n+0}' "$1"; }
-relay_rule() { awk -F '\t' -v key="$2" 'NR>2 && $1==key {print; found=1; exit} END {if (!found) exit 1}' "$1"; }
+relay_rule() { awk -F '\t' -v key="$2" 'NR>2 && (":" $1)==(":" key) {print; found=1; exit} END {if (!found) exit 1}' "$1"; }
 relay_dns_mode() { sed -n '2s/^# dns=//p' "$1"; }
 relay_validate() {
     local file=$1 n state bind lp host rp proto extra threshold
@@ -237,29 +239,38 @@ relay_boot() {
 }
 relay_socket() {
     local proto=$1 port=$2 mode=-ltn sockets
+    relay_owner_unknown=0
     [[ $proto != udp ]] || mode=-lun
     if [[ ${3:-} == realm ]]; then
         sockets=$(ss -H "$mode" -p "sport = :$port") || die 'ss 无法检查监听端口。'
         [[ -n $sockets ]] || return 1
         # Some LXC hosts hide process information; check ownership when it is visible.
-        [[ $sockets != *users:* || $sockets == *'"realm"'* || $sockets == *'"realm-slim"'* ]]
+        if [[ $sockets != *users:* ]]; then relay_owner_unknown=1; return 0; fi
+        [[ $sockets == *'"realm"'* || $sockets == *'"realm-slim"'* ]]
     else
         sockets=$(ss -H "$mode" "sport = :$port") || die 'ss 无法检查监听端口。'
         [[ -n $sockets ]]
     fi
 }
 relay_ports() {
-    local file=$1 wanted=$2 n state bind lp host rp proto p found
+    local file=$1 wanted=$2 n state bind lp host rp proto p
+    local -A current=()
+    if [[ $wanted == new ]]; then
+        # Only check newly requested sockets while the previous service is up.
+        while IFS=$'\t' read -r n state bind lp host rp proto; do
+            [[ $state == 1 ]] || continue
+            current[$lp]=$proto
+        done < <(relay_rows "$relay_conf/rules.tsv")
+    fi
     while IFS=$'\t' read -r n state bind lp host rp proto; do
         [[ $state == 1 ]] || continue
         for p in tcp udp; do
             [[ $proto == "$p" || $proto == both ]] || continue
-            found=free
+            if [[ $wanted == new && ( ${current[$lp]:-} == "$p" || ${current[$lp]:-} == both ) ]]; then continue; fi
             if [[ $wanted == used ]]; then
-                if relay_socket "$p" "$lp" realm; then found=used; fi
-            elif relay_socket "$p" "$lp"; then found=used; fi
-            if [[ $wanted != "$found" ]]; then
-                if [[ $wanted == free ]]; then warn "$n：$p/$lp 已被其他服务占用，不会修改 Node。"; fi
+                relay_socket "$p" "$lp" realm || return 1
+            elif relay_socket "$p" "$lp"; then
+                warn "$n：$p/$lp 已被其他服务占用，不会修改 Node。"
                 return 1
             fi
         done
@@ -515,6 +526,9 @@ relay_apply() {
     relay_was_active=no; if relay_active; then relay_was_active=yes; fi
     relay_was_boot=$(relay_boot_state)
     if cmp -s "$relay_txn/config.new" "$relay_txn/config.prev"; then changed=no; fi
+    if [[ $changed == yes && $relay_was_active == yes ]]; then
+        relay_ports "$candidate" new || die '新增监听端口冲突，原中转保持运行。'
+    fi
     relay_tx_started=1
     if [[ $changed == yes ]]; then
         if [[ $relay_was_active == yes ]]; then
@@ -531,7 +545,10 @@ relay_apply() {
             if (( old_count == 0 )); then relay_boot on || die '无法设置中转自启。'; fi
         fi
     fi
-    install -m 0600 "$relay_txn/rules.prev" "$relay_conf/rules.previous"
+    if ! cmp -s "$candidate" "$relay_txn/rules.prev"; then
+        install -m 0600 "$relay_txn/rules.prev" "$relay_txn/history"
+        mv -fT -- "$relay_txn/history" "$relay_conf/rules.previous"
+    fi
     install -m 0600 "$candidate" "$relay_txn/rules.live"
     mv -fT -- "$relay_txn/rules.live" "$relay_conf/rules.tsv"
     relay_tx_started=0
@@ -560,10 +577,17 @@ relay_change_rule() {
         case "$proto" in tcp|udp|both) ;; *) die '协议无效。';; esac
     fi
     relay_work=$(mktemp -d "$relay_conf/.edit.XXXXXX")
-    awk -F '\t' -v name="$n" 'NR<=2 || $1!=name' "$relay_conf/rules.tsv" >"$relay_work/candidate"
+    # Force string comparison: names "01" and "1" are distinct. Preserve order
+    # so a no-op edit cannot reorder endpoints, restart Realm or replace history.
+    local line=
     if [[ $op != remove ]]; then
-        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$n" "$state" "$bind" "$lp" "$host" "$rp" "$proto" >>"$relay_work/candidate"
+        printf -v line '%s\t%s\t%s\t%s\t%s\t%s\t%s' "$n" "$state" "$bind" "$lp" "$host" "$rp" "$proto"
     fi
+    awk -F '\t' -v name="$n" -v row="$line" '
+        NR>2 && (":" $1)==(":" name) { if (row!="") print row; seen=1; next }
+        {print}
+        END {if (!seen && row!="") print row}
+    ' "$relay_conf/rules.tsv" >"$relay_work/candidate"
     relay_apply "$relay_work/candidate"
 }
 relay_probe_tcp() {
@@ -586,7 +610,8 @@ relay_probe_tcp() {
     return 1
 }
 relay_check() {
-    local n state bind lp host rp proto result fail=0 found=0
+    local n state bind lp host rp proto result fail=0 found=0 running=no relay_owner_unknown
+    if relay_active; then running=yes; fi
     while IFS=$'\t' read -r n state bind lp host rp proto; do
         [[ $# == 0 || $1 == "$n" ]] || continue
         found=1
@@ -594,7 +619,15 @@ relay_check() {
         if [[ $state != 1 ]]; then printf '规则已禁用。\n'; continue; fi
         for result in tcp udp; do
             [[ $result == "$proto" || $proto == both ]] || continue
-            if relay_socket "$result" "$lp"; then printf '  本机 %s/%s 有监听\n' "$result" "$lp"; else printf '  本机 %s/%s 未监听\n' "$result" "$lp"; fail=1; fi
+            if [[ $running != yes ]]; then
+                printf '  Realm 未运行，无法提供 %s/%s 中转。\n' "$result" "$lp"; fail=1
+            elif ! relay_socket "$result" "$lp" realm; then
+                printf '  未检测到 Realm 监听 %s/%s，请检查端口占用。\n' "$result" "$lp"; fail=1
+            elif (( relay_owner_unknown )); then
+                printf '  本机 %s/%s 有监听，系统未提供进程归属。\n' "$result" "$lp"
+            else
+                printf '  Realm 正在监听 %s/%s。\n' "$result" "$lp"
+            fi
         done
         if [[ $proto != udp ]]; then
             if relay_probe_tcp "$host" "$rp" "$(relay_dns_mode "$relay_conf/rules.tsv")"; then
@@ -655,15 +688,47 @@ relay_cleanup() {
 relay_ask() { printf '%s' "$1"; IFS= read -r relay_answer || exit 0; }
 relay_confirm() { relay_ask "$1 [y/N]："; [[ $relay_answer == [Yy] ]]; }
 relay_menu_run() {
-    if ! /bin/bash -- "$0" --relay "$@"; then warn '操作未完成，请检查提示。'; fi
+    ui_run "Realm  /  $1" --relay "$@"
 }
+
+relay_pick() {
+    local mode=$1 n state bind lp host rp proto i=0 tag
+    local -a rows=() ids=() ui_info=('选择要操作的规则')
+    relay_pick_name=
+    if (( ! ui_full )); then
+        if [[ $mode == check ]]; then relay_ask '规则名称（回车全部）：'
+        else relay_ask '规则名称：'; fi
+        relay_pick_name=$relay_answer
+        return 0
+    fi
+    while IFS=$'\t' read -r n state bind lp host rp proto; do
+        i=$((i+1))
+        tag=停
+        if [[ $state == 1 ]]; then tag=开; fi
+        rows+=("$i|$n|$tag  $lp / $proto")
+        ids+=("$n")
+    done < <(relay_rows "$relay_conf/rules.tsv")
+    if (( i == 0 )); then ui_message '还没有规则。'; return 1; fi
+    if [[ $mode == check ]]; then rows=('a|检测全部规则' "${rows[@]}"); fi
+    ui_menu "rules_$mode" 'Realm 规则' 返回 "${rows[@]}"
+    if [[ $mode == check && $ui_choice == a ]]; then return 0; fi
+    [[ $ui_choice =~ ^[1-9][0-9]{0,6}$ ]] && (( ui_choice <= i )) || return 1
+    relay_pick_name=${ids[ui_choice-1]}
+}
+
 relay_prompt_rule() {
     local op=$1 n line state bind lp host rp proto
-    relay_ask '规则名称（字母/数字/下划线/短横线）：'; n=$relay_answer
     if [[ $op == edit ]]; then
-        line=$(relay_rule "$relay_conf/rules.tsv" "$n") || { warn '规则不存在。'; return; }
+        if ! relay_pick edit; then return 0; fi
+        n=$relay_pick_name
+        line=$(relay_rule "$relay_conf/rules.tsv" "$n") || { ui_message '规则不存在。'; return; }
         IFS=$'\t' read -r n state bind lp host rp proto <<< "$line"
+        ui_output "编辑规则  /  $n"
     else
+        ui_output '添加规则'
+        relay_ask '规则名称（字母/数字/下划线/短横线，回车取消）：'; n=$relay_answer
+        [[ -n $n ]] || return 0
+        [[ $n =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$ ]] || { ui_message '规则名称无效。'; return; }
         bind=::; lp=15443; host=; rp=443; proto=tcp
         if command -v ip >/dev/null && ip -4 route show default | grep -q '^default'; then bind=0.0.0.0; fi
     fi
@@ -672,57 +737,133 @@ relay_prompt_rule() {
     relay_ask "目标 IP 或域名${host:+ [$host]}："; host=${relay_answer:-$host}
     relay_ask "目标端口 [$rp]："; rp=${relay_answer:-$rp}
     relay_ask "协议（tcp/udp/both）[$proto]："; proto=${relay_answer:-$proto}
-    relay_confirm '应用规则？若 Realm 在运行，将短暂中断中转连接；原 Node 不变。' && relay_menu_run "$op" "$n" "$bind" "$lp" "$host" "$rp" "$proto"
-    return 0
+    printf '\n%s  %s → %s  (%s)\n' "$n" "$(relay_endpoint "$(relay_unbracket "$bind")" "$lp")" \
+        "$(relay_endpoint "$(relay_unbracket "$host")" "$rp")" "$proto"
+    if relay_confirm '保存规则？修改运行中的转发会短暂断开中转连接。'; then
+        relay_menu_run "$op" "$n" "$bind" "$lp" "$host" "$rp" "$proto"
+    fi
 }
+
+relay_tasks() {
+    local -a ui_info=('仅操作 Realm 中转服务')
+    local cache mode
+    case "$1" in
+        7)
+            ui_menu relay_service '服务管理' 返回 '1|启动 Realm' '2|停止 Realm' '3|重启 Realm'
+            case "$ui_choice" in
+                1) relay_menu_run start ;;
+                2) if ui_confirm '停止 Realm' '将断开所有中转连接'; then relay_menu_run stop; fi ;;
+                3) if ui_confirm '重启 Realm' '将短暂断开中转连接'; then relay_menu_run restart; fi ;;
+            esac ;;
+        8)
+            ui_menu relay_boot '开机自启' 返回 '1|开启|on' '2|关闭|off'
+            case "$ui_choice" in
+                1|on) relay_menu_run autostart on ;;
+                2|off) relay_menu_run autostart off ;;
+            esac ;;
+        9)
+            ui_menu relay_dns 'DNS 地址族' 返回 '1|自动|auto' '2|仅 IPv4|ipv4' '3|仅 IPv6|ipv6'
+            case "$ui_choice" in
+                1|auto) mode=auto ;; 2|ipv4) mode=ipv4 ;; 3|ipv6) mode=ipv6 ;; *) return 0 ;;
+            esac
+            if ui_confirm "DNS 改为 $mode" '可能短暂断开中转连接'; then relay_menu_run dns "$mode"; fi ;;
+        11)
+            ui_menu relay_backups '备份与恢复' 返回 '1|备份规则' '2|回滚上一份规则' '3|修复生成配置'
+            case "$ui_choice" in
+                1) relay_menu_run backup ;;
+                2) if ui_confirm '恢复上一份规则' '可能短暂断开中转连接'; then relay_menu_run rollback; fi ;;
+                3) relay_menu_run repair ;;
+            esac ;;
+        12)
+            ui_menu relay_version 'Realm 版本管理' 返回 '1|更新 Realm' '2|回滚程序' '3|卸载 Realm'
+            case "$ui_choice" in
+                1)
+                    ui_output '更新 Realm'
+                    relay_ask '缓存目录（回车在线下载）：'; cache=$relay_answer
+                    if relay_confirm '更新 Realm 到脚本固定版本？'; then relay_menu_run upgrade "$cache"; fi ;;
+                2) if ui_confirm '回滚 Realm 程序' '可能短暂断开中转连接'; then relay_menu_run rollback-binary; fi ;;
+                3) relay_menu_run uninstall ;;
+            esac ;;
+    esac
+}
+
 relay_menu() {
-    local op n mode cache
-    [[ -t 0 ]] || die '交互菜单需要终端；请使用 --relay help 查看命令。'
-    (( EUID == 0 )) || die '请使用 root 运行中转管理菜单。'
+    local context=${1:-direct} op cache state boot dns count total label back=返回
+    local -a ui_info extra=()
+    [[ -t 0 ]] || die '交互菜单需要终端，请使用 --relay help 查看命令。'
+    if [[ $context == home ]]; then
+        extra=('n|Node 安装' "${tools[@]}")
+        back=退出
+    fi
     while true; do
-        printf '\n===== Realm 中转管理 =====\n'
-        relay_status
         if ! relay_installed; then
-            printf '\n1 安装 Realm    2 准备离线缓存    0 返回\n'
-            relay_ask '选择操作：'
-            case "$relay_answer" in
-                1) relay_ask '缓存目录（回车在线下载）：'; cache=$relay_answer
-                    if relay_confirm '安装独立 Realm 中转服务（不安装/重启 Node）？'; then relay_menu_run install "$cache"; fi ;;
-                2) relay_ask '缓存输出目录 [./relay-cache]：'; cache=${relay_answer:-./relay-cache}
+            if [[ $context == home ]]; then return 0; fi
+            ui_info=("Realm 未安装    $relay_init")
+            if (( EUID != 0 )); then ui_info=('使用 root 查看和管理 Realm'); fi
+            ui_menu relay_setup 'Realm 中转' "$back" '1|安装 Realm' '2|准备离线缓存'
+            case "$ui_choice" in
+                1)
+                    ui_output '安装 Realm'
+                    relay_ask '缓存目录（回车在线下载）：'; cache=$relay_answer
+                    if relay_confirm '安装独立 Realm 中转服务（不安装或重启 Node）？'; then relay_menu_run install "$cache"; fi ;;
+                2)
+                    ui_output '准备离线缓存'
+                    relay_ask '缓存输出目录 [./relay-cache]：'; cache=${relay_answer:-./relay-cache}
                     relay_ask '目标架构（amd64 / arm64，回车当前）：'; relay_menu_run prepare-cache "$cache" "$relay_answer" ;;
-                0|q|Q) return ;;
-                *) warn '请选择菜单编号。' ;;
+                0) return 0 ;;
+                f) ;;
+                *) ui_message '请选择菜单编号。' ;;
             esac
             continue
         fi
-        printf '\n1 添加规则    2 编辑规则    3 删除规则\n4 启用规则    5 禁用规则    6 连通性检查\n7 启动/停止/重启    8 自启设置    9 DNS 地址族\n10 日志    11 备份/回滚    12 更新/卸载\n0 返回主菜单\n'
-        relay_ask '选择操作：'
-        case "$relay_answer" in
+        state=已停止
+        if relay_active; then state=运行中; fi
+        if [[ $(relay_boot_state) == on ]]; then boot=开启; else boot=关闭; fi
+        case "$(relay_dns_mode "$relay_conf/rules.tsv")" in
+            ipv4_and_ipv6) dns=自动 ;; ipv4_only) dns=IPv4 ;; ipv6_only) dns=IPv6 ;; *) dns=异常 ;;
+        esac
+        count=$(relay_count "$relay_conf/rules.tsv")
+        total=$(awk 'END {print NR-2}' "$relay_conf/rules.tsv")
+        ui_info=("Realm $state    自启$boot" "规则 $count / $total 启用    DNS $dns" "$(hostname 2>/dev/null || printf VPS)    $relay_init")
+        if (( ! ui_full )); then relay_list; fi
+        ui_menu relay 'Realm 中转' "$back" \
+            'l|规则列表|监听与目标' '1|添加规则' '2|编辑规则' '3|删除规则' '4|启用规则' '5|禁用规则' \
+            '6|连通性检查|本机 / 目标' "7|服务管理|$state" "8|开机自启|$boot" \
+            "9|DNS 地址族|$dns" '10|最近日志' '11|备份与恢复' '12|更新与卸载' "${extra[@]}"
+        case "$ui_choice" in
+            l) relay_menu_run status ;;
             1) relay_prompt_rule add ;;
             2) relay_prompt_rule edit ;;
             3|4|5)
-                case "$relay_answer" in 3) op=remove ;; 4) op=enable ;; 5) op=disable ;; esac
-                relay_ask '规则名称：'; n=$relay_answer
-                if relay_confirm '确认应用？可能短暂重启 Realm。'; then relay_menu_run "$op" "$n"; fi ;;
-            6) relay_ask '规则名称（回车全部）：'; if [[ -n $relay_answer ]]; then relay_menu_run check "$relay_answer"; else relay_menu_run check; fi ;;
-            7) relay_ask '1 启动 2 停止 3 重启 0 返回：'
-                case "$relay_answer" in 1) relay_menu_run start ;; 2) if relay_confirm '停止 Realm？'; then relay_menu_run stop; fi ;; 3) if relay_confirm '重启 Realm？'; then relay_menu_run restart; fi ;; esac ;;
-            8) relay_ask 'on / off：'; relay_menu_run autostart "$relay_answer" ;;
-            9) relay_ask 'auto / ipv4 / ipv6：'; if [[ -n $relay_answer ]]; then relay_menu_run dns "$relay_answer"; fi ;;
+                case "$ui_choice" in
+                    3) op=remove; label=删除 ;; 4) op=enable; label=启用 ;; 5) op=disable; label=禁用 ;;
+                esac
+                if ! relay_pick "$op"; then continue; fi
+                if [[ -n $relay_pick_name ]] && ui_confirm "$label规则  $relay_pick_name" '可能短暂断开中转连接'; then
+                    relay_menu_run "$op" "$relay_pick_name"
+                fi ;;
+            6)
+                if ! relay_pick check; then continue; fi
+                if [[ -n $relay_pick_name ]]; then relay_menu_run check "$relay_pick_name"; else relay_menu_run check; fi ;;
+            7|8|9|11|12) relay_tasks "$ui_choice" ;;
             10) relay_menu_run logs ;;
-            11) relay_ask '1 备份 2 回滚到上一次规则 3 修复生成配置 0 返回：'
-                case "$relay_answer" in 1) relay_menu_run backup ;; 2) if relay_confirm '回滚规则？'; then relay_menu_run rollback; fi ;; 3) relay_menu_run repair ;; esac ;;
-            12) relay_ask '1 更新 Realm 2 回滚二进制 3 卸载 Realm 0 返回：'
-                case "$relay_answer" in
-                    1) relay_ask '缓存目录（回车在线下载）：'; cache=$relay_answer; if relay_confirm '更新 Realm 到脚本固定版本？'; then relay_menu_run upgrade "$cache"; fi ;;
-                    2) if relay_confirm '回滚二进制？'; then relay_menu_run rollback-binary; fi ;;
-                    3) relay_menu_run uninstall ;;
-                esac ;;
-            0|q|Q) return ;;
-            *) warn '请选择菜单编号。' ;;
+            n) if [[ $context == home ]]; then return 0; fi ;;
+            i) if [[ $context == home ]]; then machine_page; fi ;;
+            u) if [[ $context == home ]]; then update_from_menu; fi ;;
+            0) if [[ $context == home ]]; then exit 0; fi; return 0 ;;
+            f) ;;
+            *) ui_message '请选择菜单编号。' ;;
         esac
     done
 }
+
+relay_paths() {
+    relay_name=mzn-relay
+    relay_marker='# Managed by mzn-relay installer.'
+    relay_app=/opt/mzn-relay; relay_conf=/etc/mzn-relay; relay_state=/var/lib/mzn-relay
+    relay_detect_init
+}
+
 relay_main() {
     local action=${1:-menu} dep mode
     if (( $# )); then shift; fi
@@ -730,11 +871,17 @@ relay_main() {
         [[ $# -ge 1 && $# -le 2 && -n $1 ]] || die 'prepare-cache 需要目录和可选架构。'
         relay_prepare "$@"; return ;;
     esac
-    relay_name=mzn-relay
-    relay_marker='# Managed by mzn-relay installer.'
-    relay_app=/opt/mzn-relay; relay_conf=/etc/mzn-relay; relay_state=/var/lib/mzn-relay
-    relay_detect_init
-    if [[ $action == menu || $action == --menu ]]; then relay_menu; return; fi
+    relay_paths
+    if [[ $action == menu || $action == --menu || $action == --plain ]]; then
+        [[ $# == 0 ]] || die '中转菜单不接受额外参数。'
+        if [[ $action == --plain ]]; then export MZN_PLAIN=1; fi
+        trap ui_leave EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        ui_init
+        relay_menu
+        return
+    fi
     case "$action" in
         status) [[ $# == 0 ]] || die 'status 无参数。'; relay_status; return ;;
         list) [[ $# == 0 ]] || die 'list 无参数。'; relay_installed || die '请先安装 Realm。'; relay_list; return ;;

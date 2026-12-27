@@ -35,6 +35,8 @@ sh mzn-panel.sh --container marzban-marzban-1
 sh mzn-panel.sh --native
 ```
 
+全屏菜单支持方向键、编号加 Enter 和 Esc。按 F 重新读取状态，输入 `L` 再按 Enter 可查看完整转发列表。多节点操作会再显示一个选择列表。输入 `2` 后选中节点，可分别复制 Nodes 的本机回环地址和 Hosts 的带括号 IPv6 地址。若终端显示异常，执行 `sh mzn-panel.sh --plain`。
+
 ## 添加一台节点
 
 1. 在节点机确认 REST 和 Xray API 管理监听都设为 `::`。这是监听地址。实际连接时使用这台节点可达的 IPv6 单播地址。默认管理端口是 TCP `62050` 和 `62051`。在安全组和防火墙中将这两个端口的来源限制为面板的实际出口 IPv6，单个地址可用 `/128`。代理入站端口按业务需要另行放行。
@@ -55,7 +57,7 @@ sh mzn-panel.sh --native
 
 Marzban 0.8.4 [生成 VLESS 分享链接](https://github.com/Gozargah/Marzban/blob/7f396db3e703d71a28060bc9ce4a532ec64cb1f4/app/subscription/v2ray.py#L363-L368)时会直接拼接地址和端口。假设代理端口为 `443`，链接中应出现 `@[2001:db8::20]:443`。缺少方括号时，客户端可能无法识别端口，更新订阅时就会跳过这条配置。
 
-即使脚本显示的是不带方括号的 IPv6，填入 **Hosts → Address** 时也要补上 `[]`。只在 Address 中填地址，保留原来的 XHTTP Host 和 SNI。若使用直接解析到该节点的 AAAA 域名，填 `node.example.org` 即可，无需方括号。
+从菜单 2 的 **Hosts / Address** 复制包含英文方括号的完整地址。只在 Address 中填地址，保留原来的 XHTTP Host 和 SNI。若使用直接解析到该节点的 AAAA 域名，填 `node.example.org` 即可，无需方括号。
 
 ### 多台节点怎样复用端口
 

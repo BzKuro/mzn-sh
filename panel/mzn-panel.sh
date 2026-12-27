@@ -1,11 +1,12 @@
 #!/bin/sh
 # Marzban 面板宿主机 IPv6 接入管理；独立于 Node。
-MZN_PANEL_VERSION=1.2.1
+MZN_PANEL_VERSION=1.3.0
 if [ "$#" = 1 ] && { [ "$1" = --version ] || [ "$1" = -V ]; }; then
     printf 'mzn-panel.sh v%s\n' "$MZN_PANEL_VERSION"
     exit 0
 fi
 command -v python3 >/dev/null 2>&1 || { printf '%s\n' '面板工具需要 Python 3.8+。' >&2; exit 1; }
+export MZN_PANEL_VERSION
 exec python3 -I -c '#!/usr/bin/env python3
 """Manage loopback TCP relays to IPv6 Marzban nodes. Python 3.8+, systemd."""
 import argparse
@@ -25,6 +26,11 @@ import os
 from pathlib import Path
 import re
 import shutil
+import select
+import signal
+import termios
+import tty
+import unicodedata
 import socket
 import ssl
 import subprocess
@@ -274,7 +280,7 @@ def details(item):
     print("  Address       ", item.local)
     print("  Service Port  ", rest)
     print("  API Port      ", api)
-    print("  Hosts / 订阅主机地址  {} 或对应的 AAAA 域名".format(item.remote))
+    print("  Hosts / Address  [{}] 或对应的 AAAA 域名".format(item.remote))
     print("  关闭「添加为新主机」，在 Hosts 单独设置客户端地址。")
     print("  面板保存并重新连接后再检查 API。只向面板实际出口 IPv6 放行节点管理端口。")
     print("  本地 socket   ", "  ".join(item.instances()))
@@ -518,6 +524,193 @@ def new_relay(args, items):
     add(item)
 
 
+# A full-screen menu only for interactive terminals. All service operations,
+# certificate comparisons and line input run with the normal tty restored.
+class Menu:
+    def __init__(self, plain):
+        self.full = (not plain and os.environ.get("MZN_PLAIN") != "1" and
+                     os.environ.get("TERM", "dumb") not in ("", "dumb") and
+                     sys.stdout.isatty() and sys.stdin.isatty() and
+                     sys.stdout.encoding.lower().replace("-", "") == "utf8" and self.large())
+        self.last = {}
+        self.version = "v" + os.environ.get("MZN_PANEL_VERSION", "dev")
+        self.reset = "\033[0m"
+        self.title, self.focus, self.muted, self.warn, self.good = (
+            ("\033[1m", "\033[7m", "", "", "") if os.environ.get("NO_COLOR")
+            else ("\033[1;36m", "\033[1;30;106m", "\033[2m", "\033[33m", "\033[32m"))
+        if self.full:
+            for sig in (signal.SIGTERM, signal.SIGHUP):
+                signal.signal(sig, self.interrupt)
+
+    @staticmethod
+    def interrupt(signum, frame):
+        raise SystemExit(128 + signum)
+
+    @staticmethod
+    def large():
+        cols, rows = shutil.get_terminal_size()
+        return cols >= 30 and rows >= 9
+
+    @staticmethod
+    def fit(text, width, pad=False):
+        remaining = width
+        result = []
+        for char in text:
+            if not char.isprintable():
+                char = " "
+            size = 2 if unicodedata.east_asian_width(char) in "FW" else 1
+            if size > remaining:
+                break
+            result.append(char)
+            remaining -= size
+        return "".join(result) + (" " * remaining if pad else "")
+
+    @staticmethod
+    def key(fd):
+        def get(timeout):
+            if not select.select([fd], [], [], timeout)[0]:
+                return None
+            data = os.read(fd, 1)
+            if not data or data == b"\x04":
+                raise EOFError
+            return data.decode("ascii", "ignore").lower()
+        ch = get(0.5)
+        if ch != "\x1b":
+            return ch
+        prefix = get(.18)
+        if prefix is None:
+            return "q"
+        if prefix not in ("[", "o"):
+            return ""
+        seq = ""
+        while len(seq) < 16:
+            c = get(.18)
+            if not c:
+                return ""
+            seq += c
+            if c not in "0123456789;":
+                break
+        return {"a": "k", "b": "j", "c": "\n", "d": "q", "h": "home", "f": "end",
+                "1~": "home", "4~": "end", "5~": "pgup", "6~": "pgdown"}.get(seq, "")
+
+    def select(self, title, info, choices, home=False):
+        keys = [key for key, _, _ in choices]
+        index = keys.index(self.last[title]) if self.last.get(title) in keys else 0
+        offset, digits, error = 0, "", ""
+        back = "退出" if home else "返回"
+        fd = sys.stdin.fileno()
+        saved = termios.tcgetattr(fd)
+        try:
+            tty.setcbreak(fd, termios.TCSANOW)
+            sys.stdout.write("\033[?1049h\033[?25l")
+            previous = None
+            while self.large():
+                size = shutil.get_terminal_size()
+                width, height = min(size.columns - 1, 96), size.lines
+                x = (size.columns - width) // 2 + 1
+                header = info[:height - 7]
+                space = min(len(keys), height - len(header) - 4)
+                offset = min(max(index - space + 1, offset), index, len(keys) - space)
+                current = (size, index, digits, error)
+                if previous != current:
+                    frame = [] if previous and size == previous[0] else ["\033[2J"]
+
+                    def line(y, text, color="", pad=False):
+                        frame.append("\033[{};{}H{}{}{}".format(
+                            y, x, color, self.fit(text, width, pad), self.reset))
+
+                    tail = self.version + "  "
+                    line(1, self.fit("  MZN  /  " + title, width - len(tail), True) + tail, self.title)
+                    for n, (text, color) in enumerate(header, 2):
+                        line(n, "  " + text, color)
+                    bar = "  " + "─" * (width - 4)
+                    line(len(header) + 2, bar, self.muted)
+                    for i in range(offset, offset + space):
+                        key, name, value = choices[i]
+                        marker = ">" if i == index else " "
+                        prefix = " {} {:>2}  ".format(marker, key.upper())
+                        text = prefix + name
+                        if value:
+                            max_value = max(5, (width - len(prefix)) // 2 - 2)
+                            value = self.fit(value, max_value)
+                            cells = sum(2 if unicodedata.east_asian_width(c) in "FW" else 1 for c in value)
+                            text = self.fit(text, width - cells - 2, True) + value
+                        tone = self.focus if i == index else (self.warn if "删除" in name else "")
+                        line(len(header) + 3 + i - offset, text, tone, True)
+                    line(height - 1, bar, self.muted)
+                    pos = ("[" + digits + "]" if digits else "{}/{}".format(index + 1, len(keys))) + "  "
+                    hint = "↑↓  Enter  0 " + back
+                    if width >= 37:
+                        hint = "↑↓ 选择  Enter 确认  0 " + back
+                    if width >= 59:
+                        hint = "↑↓ 选择   Enter 确认   Esc " + back + "   编号跳转"
+                        if home and width >= 68:
+                            hint += "   F 刷新"
+                    line(height, self.fit("  " + (error or hint), width - len(pos), True) + pos, self.title)
+                    sys.stdout.write("".join(frame))
+                    sys.stdout.flush()
+                    previous = current
+                key = self.key(fd)
+                if not key:
+                    continue
+                error = ""
+                if key == "q":
+                    return "0"
+                if key in ("\n", "\r"):
+                    if digits == "0":
+                        return "0"
+                    if digits and digits not in keys:
+                        digits, error = "", "编号无效"
+                        continue
+                    self.last[title] = keys[index]
+                    return keys[index]
+                if key == "f" and home:
+                    return "f"
+                if key in ("j", "k"):
+                    index = (index + (1 if key == "j" else -1)) % len(keys)
+                elif key in ("home", "end", "pgup", "pgdown"):
+                    index = {"home": 0, "end": len(keys) - 1, "pgup": max(0, index - space),
+                             "pgdown": min(len(keys) - 1, index + space)}[key]
+                elif key in ("\x7f", "\b"):
+                    digits = ""
+                elif key.isalnum():
+                    digits = digits + key if key.isdigit() and digits.isdigit() and len(digits) < 4 else key
+                    if digits in keys:
+                        index = keys.index(digits)
+                    else:
+                        error = "Enter " + back if digits == "0" else "编号无效"
+                    continue
+                digits = ""
+            self.full = False
+            return None
+        finally:
+            try:
+                termios.tcsetattr(fd, termios.TCSANOW, saved)
+            finally:
+                sys.stdout.write("\033[0m\033[?25h\033[?1049l")
+                sys.stdout.flush()
+
+    def home(self, args):
+        items, warnings = inventory()
+        desc, ok = network(args)
+        host = systemd_host()
+        info = [(socket.gethostname() + ("    systemd" if host else "    未检测到 systemd"),
+                 "" if host else self.warn), (desc, "" if ok else self.warn),
+                ("IPv6 转发    {} 条".format(len(items)), "")]
+        if warnings:
+            info.append(("{} 条配置异常，按 L 查看".format(len(warnings)), self.warn))
+        for item in items[:3]:
+            status = item.statuses()
+            active = status == ("active", "active")
+            info.append(("{}  {}  {}".format(item.local, "运行中" if active else "/".join(status), item.name),
+                         self.good if active else self.warn))
+        return items, self.select("Panel 转发", info, [
+            ("1", "添加 IPv6 节点", ""), ("2", "面板填写值", "Nodes / Hosts"),
+            ("3", "检测连接", "REST / API"), ("4", "修改目标 IPv6", ""),
+            ("5", "启停与自启", ""), ("6", "删除转发", ""), ("7", "接管旧模板", ""),
+            ("8", "IPv6 接入说明", ""), ("l", "完整转发列表", "")], home=True)
+
+
 def choose(args, items, cmd):
     if cmd == "8":
         print(GUIDE)
@@ -527,7 +720,18 @@ def choose(args, items, cmd):
         return
     require(cmd in ("2", "3", "4", "5", "6", "7"), "请选择菜单编号。")
     require(items, "请先添加转发。")
-    idx = ask("选择转发编号（0 取消）")
+    idx = None
+    was_full = args.menu.full
+    if was_full:
+        idx = args.menu.select("选择转发", [("名称与本机回环地址", "")],
+                               [(str(n), v.name, v.local) for n, v in enumerate(items, 1)])
+        if idx == "0":
+            return False
+    if idx is None:
+        if was_full:
+            for n, v in enumerate(items, 1):
+                print(" ", n, v.name, v.local, "[" + v.remote + "]")
+        idx = ask("选择转发编号（0 取消）")
     require(idx.isdecimal() and 1 <= int(idx) <= len(items), "编号无效。")
     item = items[int(idx) - 1]
     if cmd == "2":
@@ -550,7 +754,14 @@ def choose(args, items, cmd):
             confirm("转发目标改为 {} 将断开当前管理连接，继续？".format(remote))
             change(item, "edit", replace(item, remote=remote))
         elif cmd == "5":
-            choice = ask("1 开启并自启，2 停止并取消自启，0 返回")
+            choice = None
+            if args.menu.full:
+                choice = args.menu.select("启停与自启", [(item.name + "    " + item.local, "")],
+                                          [("1", "开启并自启", ""), ("2", "停止并取消自启", "")])
+                if choice == "0":
+                    return False
+            if choice is None:
+                choice = ask("1 开启并自启，2 停止并取消自启，0 返回")
             require(choice in ("1", "2"), "选项无效。")
             prepare(args, choice == "1")
             confirm("开启并自启？" if choice == "1" else "停止该转发并取消自启？")
@@ -570,26 +781,39 @@ def main():
     group.add_argument("--container", help="指定 Marzban 面板容器名")
     group.add_argument("--native", action="store_true", help="确认面板原生运行在本机")
     parser.add_argument("--list", action="store_true", help="只读列出转发")
+    parser.add_argument("--plain", action="store_true", help="使用普通数字菜单")
     args = parser.parse_args()
     if args.list:
         show(args)
         return
     require(sys.stdin.isatty(), "请在交互终端运行，或用 --list 只读查看。")
+    args.menu = Menu(args.plain)
     while True:
-        items = show(args)
         try:
-            print("""
+            cmd = None
+            if args.menu.full:
+                items, cmd = args.menu.home(args)
+            if cmd is None:
+                items = show(args)
+                print("""
   1  添加 IPv6 节点转发    2  查看面板填写值
   3  检测 REST / API       4  修改目标 IPv6
   5  启停与开机自启        6  删除转发
   7  接管旧模板            8  IPv6 接入说明
   0  退出""")
-            cmd = input("选择操作：").strip()
-            if cmd.lower() in ("0", "q", ""):
+                cmd = input("选择操作：").strip().lower()
+            if cmd in ("0", "q", ""):
                 return
-            choose(args, items, cmd)
+            if cmd == "f":
+                continue
+            if cmd == "l":
+                show(args)
+            elif choose(args, items, cmd) is False:
+                continue
         except (Problem, OSError, ValueError, subprocess.SubprocessError) as exc:
             print("提示", exc)
+        if args.menu.full:
+            input("\n  按 Enter 返回菜单 ")
 
 
 if __name__ == "__main__":

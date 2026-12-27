@@ -1,7 +1,7 @@
 #!/bin/sh
 # shellcheck shell=bash
 # 低配 VPS 原生 Marzban Node 与 Realm 中转管理工具。
-MZN_VERSION=1.2.1
+MZN_VERSION=1.3.0
 if [ "$#" = 1 ] && { [ "$1" = --version ] || [ "$1" = -V ]; }; then
     printf 'mzn.sh v%s\n' "$MZN_VERSION"
     exit 0
@@ -12,7 +12,8 @@ if [ "$#" = 1 ] && { [ "$1" = --help ] || [ "$1" = -h ]; }; then
 直接运行 sh mzn.sh 进入中文菜单，查看机器配置和节点状态。输入 0 返回或退出。
 
   --version                   查看管理脚本版本
-  --menu                      打开交互菜单
+  --menu                      打开 Node 菜单（纯中转机默认进 Realm）
+  --plain                     使用普通数字菜单，放在操作前
   --relay [操作]               独立 Realm Slim 中转管理（默认菜单）
   --relay help                 查看规则、安装和维护命令
   --install                   安装原生 Marzban Node

@@ -1,4 +1,5 @@
 # shellcheck shell=bash
+if [[ ${1:-} == --plain ]]; then export MZN_PLAIN=1; shift; fi
 # 独立中转入口不初始化 Node，也不获取 Node 的维护锁。
 if [[ ${1:-} == --relay ]]; then
     shift
@@ -31,6 +32,7 @@ lxc_mode=0
 autostart_option=
 debug_option=
 action=auto
+auto_home=0
 argument=
 while (($#)); do
     case "$1" in
@@ -90,7 +92,7 @@ if [[ -n $autostart_option || -n $debug_option ]]; then
     esac
 fi
 case "$action" in
-    auto) action=menu ;;
+    auto) action=menu; auto_home=1 ;;
     tune) [[ -z $argument || $argument == custom ]] || die '--tune 可选参数为 custom。' ;;
     bbr|swap)
         if [[ $action == bbr && -z $argument ]]; then argument=on; fi
@@ -186,6 +188,7 @@ cleanup() {
     local rc=$?
     trap - EXIT ERR
     set +e
+    ui_leave
     if (( rc != 0 )); then
         if [[ -n $transaction ]]; then restore_transaction "$transaction"; fi
         if (( created_unit )); then
@@ -280,8 +283,11 @@ flock -n 9 || die '已有另一个节点维护进程正在运行。'
 if [[ $action != install && $action != bbr && $action != swap ]]; then
     managed_install || die '未找到此脚本安装的原生节点。'
     recover_pending_changes
-    [[ -f $conf_dir/node.env && ! -L $conf_dir/node.env && -f $conf_dir/panel.pem &&
-        ! -L $conf_dir/panel.pem && -x $xray_runner ]] || die '原生节点的配置或 Xray 文件不完整。'
+    # Keep logs and stop available when the runtime files need repair.
+    if [[ $action != logs && $action != stop ]]; then
+        [[ -f $conf_dir/node.env && ! -L $conf_dir/node.env && -f $conf_dir/panel.pem &&
+            ! -L $conf_dir/panel.pem && -x $xray_runner ]] || die '原生节点配置或 Xray 文件不完整，可用 --logs 排查。'
+    fi
     case "$action" in
         status) show_status; exit 0 ;;
         logs) show_service_logs; exit 0 ;;

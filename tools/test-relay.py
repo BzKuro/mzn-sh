@@ -231,6 +231,85 @@ relay_apply "$relay_conf/candidate"
     print("PASS: successful rule update retains previous version")
 
 
+def editing_test(work):
+    d = work / "edit"
+    d.mkdir()
+    rules = d / "rules.tsv"
+    config = d / "config.toml"
+    rows = [("01", 1, "::", 40827, "2001:db8::10", 30827, "tcp"),
+            ("1", 1, "::", 40828, "2001:db8::11", 30828, "tcp")]
+    rules_file(rules, rows)
+    before = rules.read_bytes()
+    rules.write_bytes(before.rstrip(b"\n"))
+    assert len(tomllib.loads(render(rules))["endpoints"]) == 2
+    rules.write_bytes(before)
+    assert shell('relay_rule "$1" 1', rules).stdout.split("\t")[0] == "1"
+    config.write_text(render(rules))
+    history = d / "rules.previous"
+    history.write_text("previous version\n")
+    harness = r'''
+relay_conf=$1; relay_name=$(id -gn)
+relay_work=; relay_txn=; relay_tx_started=0; relay_bin_tx=0; relay_installing=0
+relay_active(){ return 0; }
+relay_boot_state(){ echo on; }
+relay_control(){ echo "$1" >>"$relay_conf/changes"; }
+relay_socket(){ [[ $2 == 40829 ]]; }
+relay_start_checked(){ echo started >>"$relay_conf/changes"; }
+relay_boot(){ :; }
+trap relay_cleanup EXIT
+'''
+    for command in ("enable 01", "edit 01 :: 40827 2001:db8::10 30827 tcp"):
+        output = shell(harness + "relay_change_rule " + command, d).stdout
+        assert "没有变化" in output
+        assert rules.read_bytes() == before
+        assert history.read_text() == "previous version\n"
+        assert not (d / "changes").exists()
+    busy = shell(harness + "relay_change_rule add new :: 40829 2001:db8::11 30829 tcp", d, check=False)
+    assert busy.returncode and "端口冲突" in busy.stderr
+    assert not (d / "changes").exists() and rules.read_bytes() == before
+    # A generated-file repair must not overwrite the last real rule revision.
+    config.write_text("broken\n")
+    shell(harness + 'relay_apply "$relay_conf/rules.tsv"', d)
+    assert history.read_text() == "previous version\n" and config.read_text() == render(rules)
+    shell(harness + "relay_change_rule disable 1", d)
+    assert rules.read_text().splitlines()[2].startswith("01\t1\t")
+    assert rules.read_text().splitlines()[3].startswith("1\t0\t")
+    shell(harness + "relay_change_rule remove 1", d)
+    assert rules.read_text().splitlines()[2:] == [before.decode().splitlines()[2]]
+    print("PASS: numeric names, final record, idempotence, pre-stop conflict check and repair history")
+
+
+def diagnostics_test(work):
+    d = work / "diagnostics"
+    d.mkdir()
+    rules_file(d / "rules.tsv", [("hk", 1, "::", 40827, "2001:db8::22", 30827, "tcp")])
+    code = r'''
+relay_conf=$1; service=$2; owner=$3
+relay_active(){ [[ $service == running ]]; }
+ss(){ printf 'LISTEN 0 128 [::]:40827 %s\n' "$owner"; }
+relay_probe_tcp(){ return 0; }
+relay_check hk
+'''
+    other = 'users:(("other",pid=42,fd=6))'
+    realm = 'users:(("realm",pid=42,fd=6))'
+    for state, owner, success, marker in [
+        ("running", realm, True, "Realm 正在监听"),
+        ("running", other, False, "未检测到 Realm"),
+        ("stopped", realm, False, "Realm 未运行"),
+        ("running", "", True, "未提供进程归属"),
+    ]:
+        result = shell(code, d, state, owner, check=False)
+        assert (result.returncode == 0) == success and marker in result.stdout, result
+    # Exercise the real TCP probe over loopback without any external destination.
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        shell('relay_probe_tcp 127.0.0.1 "$1" ipv4_and_ipv6', port)
+    assert shell('relay_probe_tcp 127.0.0.1 "$1" ipv4_and_ipv6', port, check=False).returncode
+    print("PASS: process-aware diagnostics and live loopback TCP success/failure")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--realm", type=Path, help="Path to already verified Realm Slim v2.9.6")
@@ -239,6 +318,8 @@ if __name__ == "__main__":
         work = Path(directory)
         validation_test(work)
         rollback_test(work)
+        editing_test(work)
+        diagnostics_test(work)
         if args.realm:
             real_test(args.realm.resolve(), work)
         else:

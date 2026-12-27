@@ -108,40 +108,29 @@ edit_inbounds() {
 
 edit_settings() {
     local certificate=沿用当前证书
+    local -a ui_info
+    ui_init
     while true; do
-        printf '\n  节点配置  ·  统一保存后生效\n'
-        printf '  1  监听地址     REST %s，API %s\n' "$service_host" "$api_host"
-        printf '  2  管理端口     REST %s，API %s\n' "$service_port" "$api_port"
-        printf '  3  入站 Tag     %s\n' "${inbounds:-全部}"
-        printf '  4  面板证书     %s\n' "$certificate"
-        printf '  s  保存并检查   0  放弃修改并返回\n'
-        ask '选择配置：'
-        case "$answer" in
-            1)
-                ask '监听地址  1 IPv4（0.0.0.0）  2 IPv6（::）  0 返回：'
-                case "$answer" in
-                    1) listen_family=ipv4 ;;
-                    2) listen_family=ipv6 ;;
-                    0|'') continue ;;
-                    *) warn '请选择 1 或 2。'; continue ;;
-                esac
-                select_listen_hosts
-                ;;
-            2) edit_ports ;;
-            3) edit_inbounds ;;
+        ui_info=('修改暂存，按 S 保存后生效' "REST  $service_host / $service_port" "API   $api_host / $api_port")
+        ui_menu settings '节点配置' 放弃 '1|监听地址' '2|管理端口' \
+            "3|入站 Tag|${inbounds:-全部}" "4|面板证书|$certificate" 's|保存并检查'
+        case "$ui_choice" in
+            1) listen_menu settings ;;
+            2) ui_output '管理端口'; edit_ports ;;
+            3) ui_output '入站 Tag'; edit_inbounds ;;
             4)
+                ui_output '面板证书'
                 rm -f -- "$stage/panel-input.pem"
                 read_panel_cert
                 validate_panel_cert
                 certificate=$(openssl x509 -in "$stage/panel.pem" -noout -enddate)
                 printf '已验证面板证书。\n'
                 ;;
-            s|S)
-                ask '保存并短暂启动或重启节点进行 TLS 检查？[y/N]：'
-                if [[ $answer == [Yy] ]]; then return 0; fi
+            s)
+                if ui_confirm '保存配置并检查 TLS' '将短暂启动或重启节点'; then ui_leave; return 0; fi
                 ;;
-            0|q|Q) printf '已放弃本次修改。\n'; exit 0 ;;
-            *) warn '请选择菜单中的编号或 s。' ;;
+            0) ui_leave; printf '已放弃本次修改。\n'; exit 0 ;;
+            *) ui_message '请选择菜单中的编号或 s。' ;;
         esac
     done
 }

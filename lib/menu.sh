@@ -6,44 +6,43 @@ opposite() {
     esac
 }
 
-# 每次操作重新检查节点、独立持锁并负责回滚，菜单等待输入期间释放锁。
-run_menu_action() {
-    if ! /bin/bash -- "$0" "$@"; then
-        warn '操作未完成，请根据上方提示重试。'
-    fi
-}
-
-ask_main_action() {
-    printf '  R  Realm · 独立中转管理\n'
+# Each maintenance command acquires its own lock. Never hold it at the dashboard.
+menu_tools() {
+    tools=('i|系统信息|CPU / 内存 / 网络')
     if declare -F mzn_update >/dev/null; then
         if [[ -e $mzn_root/lib/main.sh || -e $mzn_root/.git ]]; then
-            printf '  U  检查脚本更新     v%s（完整源码）\n' "$MZN_VERSION"
+            tools+=('u|检查脚本更新|完整源码')
         else
-            printf '  U  检查并更新脚本   v%s\n' "$MZN_VERSION"
+            tools+=('u|更新管理脚本|保留旧入口')
         fi
     fi
-    ask '选择操作：'
 }
 
 update_from_menu() {
     local before
     if ! declare -F mzn_update >/dev/null; then
-        warn '单文件版请手动替换脚本。'
+        ui_message '单文件版请手动替换脚本。'
         return
     fi
     if [[ -e $mzn_root/lib/main.sh || -e $mzn_root/.git ]]; then
-        run_menu_action --check-update
+        ui_run '检查脚本更新' --check-update
         return
     fi
     before=$(sha256sum <"$0")
-    run_menu_action --update
+    ui_run '更新管理脚本' --update
     if [[ $(sha256sum <"$0") != "$before" ]]; then
-        printf '正在重新打开新版菜单。\n'
         exec /bin/bash -- "$0"
     fi
 }
 
+machine_page() {
+    ui_output '系统信息'
+    show_machine
+    ui_pause
+}
+
 choose_cache() {
+    ui_output '安装缓存'
     ask '输入已有缓存目录（回车保留，- 改用在线下载）：'
     case "$answer" in
         '') return ;;
@@ -52,7 +51,7 @@ choose_cache() {
             if [[ -d $answer ]]; then
                 cache_dir=$(cd -- "$answer" && pwd -P)
             else
-                warn '缓存目录不存在。'
+                ui_message '缓存目录不存在。'
             fi
             ;;
     esac
@@ -60,49 +59,41 @@ choose_cache() {
 
 prepare_from_menu() {
     local target
-    ask '目标架构  1 amd64  2 arm64  0 返回：'
-    case "$answer" in
+    local -a ui_info=('按目标 VPS 的架构准备下载')
+    ui_menu cache '安装缓存' 返回 '1|amd64|x86_64' '2|arm64|aarch64'
+    case "$ui_choice" in
         1) target=amd64 ;;
         2) target=arm64 ;;
-        0|'') return ;;
-        *) warn '架构选项无效。'; return ;;
+        0) return ;;
+        *) ui_message '架构选项无效。'; return ;;
     esac
+    ui_output '安装缓存'
     ask '缓存输出目录 [./node-cache]：'
-    run_menu_action --prepare-cache "${answer:-./node-cache}" --target-arch "$target"
+    ui_run '准备安装缓存' --prepare-cache "${answer:-./node-cache}" --target-arch "$target"
 }
 
 installation_menu() {
-    local family=自动 mode=自动 options=()
+    local family mode=自动 options=()
     select_listen_hosts
     if [[ $service_host == :: ]]; then family=IPv6; else family=IPv4; fi
-    if [[ -z $listen_family ]]; then family="自动（$family）"; else options+=("--$listen_family"); fi
+    if [[ -z $listen_family ]]; then family="自动 / $family"; else options+=("--$listen_family"); fi
     if (( lxc_mode )); then mode=开启; options+=(--lxc); fi
     if [[ -n $cache_dir ]]; then options+=(--cache-dir "$cache_dir"); fi
-    printf '\n  当前机器未安装本脚本管理的 Node\n'
-    printf '  1  安装 Node        2  环境预检\n'
-    printf '  3  管理端口监听     %s\n' "$family"
-    printf '  4  LXC 低配模式     %s\n' "$mode"
-    printf '  5  开机自启         %s\n' "$(switch_label "$autostart_option")"
-    printf '  6  DEBUG 日志       %s\n' "$(switch_label "$debug_option")"
-    printf '  7  安装缓存         %s\n' "${cache_dir:-在线下载}"
-    printf '  8  准备安装缓存     0  退出\n'
-    ask_main_action
-    case "$answer" in
-        1) run_menu_action --install "${options[@]}" --autostart "$autostart_option" --debug "$debug_option" ;;
-        2) run_menu_action --preflight "${options[@]}" ;;
-        3)
-            ask '管理端口监听  1 IPv4  2 IPv6  3 自动  0 返回：'
-            case "$answer" in
-                1) listen_family=ipv4 ;;
-                2) listen_family=ipv6 ;;
-                3) listen_family= ;;
-                0|'') ;;
-                *) warn '监听选项无效。' ;;
-            esac
-            ;;
+    ui_info+=("Node 未安装    Realm $relay_brief" "$summary")
+    if ! runtime_ready; then ui_info+=('未检测到服务管理器，请先预检'); fi
+    if (( EUID != 0 )); then ui_info+=('安装和维护需要 root'); fi
+    ui_menu setup 'Node 安装' 退出 \
+        "1|安装 Node|$node_baseline" '2|环境预检' "3|管理端口监听|$family" \
+        "4|LXC 低配模式|$mode" "5|开机自启|$(switch_label "$autostart_option")" \
+        "6|DEBUG 日志|$(switch_label "$debug_option")" "7|安装缓存|${cache_dir:-在线下载}" \
+        '8|准备安装缓存' "r|Realm 中转|$relay_brief" "${tools[@]}"
+    case "$ui_choice" in
+        1) ui_run '安装 Node' --install "${options[@]}" --autostart "$autostart_option" --debug "$debug_option" ;;
+        2) ui_run '环境预检' --preflight "${options[@]}" ;;
+        3) listen_menu setup ;;
         4)
             case "$virtualization" in
-                lxc|lxc-libvirt) warn '已识别 LXC，安装时使用容器模式。' ;;
+                lxc|lxc-libvirt) ui_message '已识别 LXC，安装时使用容器模式。' ;;
                 *) lxc_mode=$((1 - lxc_mode)) ;;
             esac
             ;;
@@ -110,144 +101,183 @@ installation_menu() {
         6) debug_option=$(opposite "$debug_option") ;;
         7) choose_cache ;;
         8) prepare_from_menu ;;
-        r|R) run_menu_action --relay ;;
-        u|U) update_from_menu ;;
-        0|q|Q) exit 0 ;;
-        *) warn '请选择菜单中的编号。' ;;
+        *) node_common ;;
+    esac
+}
+
+node_common() {
+    case "$ui_choice" in
+        i) machine_page ;;
+        r) ui_run 'Realm 中转' --relay ;;
+        u) update_from_menu ;;
+        f) ;;
+        0) exit 0 ;;
+        *) ui_message '请选择菜单中的编号。' ;;
+    esac
+}
+
+tuning_menu() {
+    local -a ui_info=('下次 Xray 启动时生效')
+    local line
+    while IFS= read -r line; do ui_info+=("$line"); done < <(
+        awk '/^export GO/ {sub(/^export /,""); print} /^unset GOMAXPROCS/ {print "GOMAXPROCS=auto"}' "$xray_runner")
+    ui_menu tune 'Xray 资源调优' 返回 '1|自动选档' '2|手动配置'
+    case "$ui_choice" in
+        1) ui_run '自动调优' --tune ;;
+        2) ui_run '手动配置' --tune custom ;;
     esac
 }
 
 switches_menu() {
     local boot debug target tcp swap
+    local -a entries ui_info
     while managed_install; do
         boot=$(autostart_state)
         debug=$(config_value DEBUG)
-        printf '\n  功能开关  ·  选择编号切换\n'
-        printf '  1  开机自启          %s\n' "$(switch_label "$boot")"
-        printf '  2  DEBUG 日志        %s\n' "$(switch_label "$debug")"
-        printf '  3  Xray 资源调优\n'
+        ui_info=('Node 运行设置')
+        entries=("1|开机自启|$(switch_label "$boot")" "2|DEBUG 日志|$(switch_label "$debug")" '3|Xray 资源调优')
         if (( lxc_mode )); then
-            printf '     LXC 模式下，BBR 和 Swap 由宿主机管理。\n'
+            ui_info+=('LXC 的 BBR 和 Swap 由宿主机管理')
         else
             tcp=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || printf 未知)
             swap=off
             if swap_active; then swap=on; fi
-            printf '  4  TCP BBR           当前算法 %s\n' "$tcp"
-            printf '  5  专用 Swap         %s\n' "$(switch_label "$swap")"
+            entries+=("4|TCP BBR|$tcp" "5|专用 Swap|$(switch_label "$swap")")
         fi
-        printf '  0  返回主菜单\n'
-        ask '选择功能：'
-        case "$answer" in
+        ui_menu switches '功能开关' 返回 "${entries[@]}"
+        case "$ui_choice" in
             1)
-                if [[ $boot == unknown ]]; then warn '无法确定开机状态，请先检查服务管理器。'; continue; fi
-                run_menu_action --autostart "$(opposite "$boot")"
-                ;;
+                if [[ $boot == unknown ]]; then ui_message '无法确定开机状态，请先检查服务管理器。'; continue; fi
+                ui_run '开机自启' --autostart "$(opposite "$boot")" ;;
             2)
                 target=$(opposite "$debug")
-                ask "$(switch_label "$target") DEBUG 会短暂启动或重启服务，继续？[y/N]："
-                if [[ $answer == [Yy] ]]; then run_menu_action --debug "$target"; fi
-                ;;
-            3)
-                awk '/^export GO/ {sub(/^export /,""); print "     " $0} /^unset GOMAXPROCS/ {print "     GOMAXPROCS=auto"}' "$xray_runner"
-                ask '1 自动选档  2 手动配置  0 返回：'
-                case "$answer" in
-                    1) run_menu_action --tune ;;
-                    2) run_menu_action --tune custom ;;
-                esac
-                ;;
+                if ui_confirm "$(switch_label "$target") DEBUG 日志" '将短暂启动或重启服务'; then
+                    ui_run 'DEBUG 日志' --debug "$target"
+                fi ;;
+            3) tuning_menu ;;
             4|5)
-                if (( lxc_mode )); then warn '此项由宿主机管理。'; continue; fi
-                if [[ $answer == 5 ]]; then
-                    run_menu_action --swap "$(opposite "$swap")"
+                if (( lxc_mode )); then ui_message '此项由宿主机管理。'; continue; fi
+                if [[ $ui_choice == 5 ]]; then
+                    ui_run '专用 Swap' --swap "$(opposite "$swap")"
                 elif [[ $tcp == bbr ]]; then
-                    run_menu_action --bbr off
+                    ui_run 'TCP BBR' --bbr off
                 else
-                    run_menu_action --bbr on
-                fi
-                ;;
-            0|q|Q) return ;;
-            *) warn '请选择菜单中的编号。' ;;
+                    ui_run 'TCP BBR' --bbr on
+                fi ;;
+            f) ;;
+            0) return ;;
+            *) ui_message '请选择菜单中的编号。' ;;
         esac
     done
 }
 
 versions_menu() {
     local options=() component
-    printf '\n  1  升级 Node     2  升级 Xray\n  3  回滚 Node     4  回滚 Xray\n  5  回滚配置      0  返回\n'
-    ask '选择操作：'
-    case "$answer" in
+    local -a ui_info=("Node  $(current_node_version)" '升级和回滚会短暂中断连接')
+    ui_menu versions '升级与回滚' 返回 '1|升级 Node' '2|升级 Xray' '3|回滚 Node' '4|回滚 Xray' '5|回滚配置'
+    case "$ui_choice" in
         1|2)
-            if [[ $answer == 1 ]]; then component=node; else component=xray; fi
+            if [[ $ui_choice == 1 ]]; then component=node; else component=xray; fi
             if [[ -n $cache_dir ]]; then options+=(--cache-dir "$cache_dir"); fi
-            ask "升级 $component 会短暂启动或重启节点，继续？[y/N]："
-            if [[ $answer == [Yy] ]]; then run_menu_action "--upgrade-$component" "${options[@]}"; fi
-            ;;
+            if ui_confirm "升级 $component" '将短暂启动或重启节点'; then
+                ui_run "升级 $component" "--upgrade-$component" "${options[@]}"
+            fi ;;
         3|4|5)
-            case "$answer" in 3) component=node ;; 4) component=xray ;; 5) component=config ;; esac
-            ask "恢复上一版 $component 并检查服务？[y/N]："
-            if [[ $answer == [Yy] ]]; then run_menu_action --rollback "$component"; fi
-            ;;
-        0|q|Q) return ;;
-        *) warn '请选择菜单中的编号。' ;;
+            case "$ui_choice" in 3) component=node ;; 4) component=xray ;; 5) component=config ;; esac
+            if ui_confirm "恢复上一版 $component" '将短暂启动或重启节点'; then
+                ui_run '恢复并检查' --rollback "$component"
+            fi ;;
+        0) return ;;
+        *) ui_message '请选择菜单中的编号。' ;;
     esac
 }
 
 maintenance_menu() {
-    local status=已停止 operation=启动 rest api
+    local status=已停止 operation=启动 rest api api_state=未知 port rest_port version boot
     if service_active; then status=运行中; operation=停止; fi
-    printf '\n  Node %s  ·  %s  ·  自启%s  ·  DEBUG %s\n' \
-        "$(current_node_version)" "$status" "$(switch_label "$(autostart_state)")" "$(switch_label "$(config_value DEBUG)")"
-    rest=$(config_value SERVICE_HOST)
-    api=$(config_value XRAY_API_HOST)
-    printf '  REST  %s / %s  ·  API  %s / %s\n\n' "${rest:-0.0.0.0}" "$(config_value SERVICE_PORT)" \
-        "${api:-0.0.0.0}" "$(config_value XRAY_API_PORT)"
-    printf '  1  详细状态      2  最近日志\n  3  %s Node     4  重启并检查\n' "$operation"
-    printf '  5  节点配置      6  功能开关\n  7  升级与回滚    8  备份配置\n  9  环境预检     10  卸载 Node\n  0  退出\n'
-    ask_main_action
-    case "$answer" in
-        1) run_menu_action --status ;;
-        2) run_menu_action --logs ;;
+    version=$(current_node_version)
+    boot=$(switch_label "$(autostart_state)")
+    ui_info+=("Node $status    $version    自启$boot")
+    rest=
+    if [[ -r $conf_dir/node.env && ! -L $conf_dir/node.env ]]; then
+        rest=$(config_value SERVICE_HOST); rest=${rest//\"/}
+        api=$(config_value XRAY_API_HOST); api=${api//\"/}
+        port=$(config_value XRAY_API_PORT); rest_port=$(config_value SERVICE_PORT)
+        if [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && (( port <= 65535 )); then
+            if port_taken "$port"; then api_state=已监听; elif [[ $? == 1 ]]; then api_state=未监听; fi
+        fi
+        ui_info+=("REST ${rest_port:-?}    Xray API ${port:-?} $api_state" "Realm $relay_brief    DEBUG $(switch_label "$(config_value DEBUG)")")
+        if (( ! ui_full )); then printf '  REST %s / API %s\n' "${rest:-0.0.0.0}" "${api:-0.0.0.0}"; fi
+    else
+        ui_info+=('配置异常，请检查 node.env')
+    fi
+    ui_info+=("$summary")
+    ui_menu node 'Node 维护' 退出 \
+        '1|状态与证书|REST / TLS' '2|最近日志' "3|$operation Node" '4|重启并检查' \
+        '5|节点配置|监听 / 端口 / Tag' '6|功能开关' '7|升级与回滚' '8|备份配置' \
+        '9|环境预检' '10|卸载 Node' "r|Realm 中转|$relay_brief" "${tools[@]}"
+    case "$ui_choice" in
+        1) ui_run '状态与证书' --status ;;
+        2) ui_run '最近日志' --logs ;;
         3)
             if [[ $operation == 停止 ]]; then
-                ask '停止 Node 会断开当前连接，继续？[y/N]：'
-                if [[ $answer == [Yy] ]]; then run_menu_action --stop; fi
+                if ui_confirm '停止 Node' '将断开当前连接'; then ui_run '停止 Node' --stop; fi
             else
-                run_menu_action --start
-            fi
-            ;;
+                ui_run '启动 Node' --start
+            fi ;;
         4)
-            ask '重启会短暂断开连接，继续？[y/N]：'
-            if [[ $answer == [Yy] ]]; then run_menu_action --restart; fi
-            ;;
-        5) run_menu_action --settings ;;
+            if ui_confirm '重启 Node 并检查' '将短暂断开当前连接'; then ui_run '重启并检查' --restart; fi ;;
+        5) ui_run '节点配置' --settings ;;
         6) switches_menu ;;
         7) versions_menu ;;
-        8) run_menu_action --backup ;;
+        8) ui_run '备份配置' --backup ;;
         9)
             local checks=()
             if [[ -n $cache_dir ]]; then checks+=(--cache-dir "$cache_dir"); fi
             if [[ $rest == :: ]]; then checks+=(--ipv6); elif [[ $rest == 0.0.0.0 ]]; then checks+=(--ipv4); fi
-            run_menu_action --preflight "${checks[@]}"
-            ;;
-        10) run_menu_action --uninstall ;;
-        r|R) run_menu_action --relay ;;
-        u|U) update_from_menu ;;
-        0|q|Q) exit 0 ;;
-        *) warn '请选择菜单中的编号。' ;;
+            ui_run '环境预检' --preflight "${checks[@]}" ;;
+        10) ui_run '卸载 Node' --uninstall ;;
+        *) node_common ;;
     esac
 }
 
+# Reuse the local service manager on mixed hosts. A missing or outdated Realm
+# module must not prevent offline maintenance of an otherwise healthy Node.
+menu_relay_status() {
+    if [[ ! -f /opt/mzn-relay/managed || -L /opt/mzn-relay/managed || ! -x /opt/mzn-relay/realm ]] ||
+       ! grep -qxF '# Managed by mzn-relay installer.' /opt/mzn-relay/managed 2>/dev/null; then
+        relay_brief=未安装
+    elif [[ $init == unknown ]]; then
+        relay_brief=已安装
+    elif init_service_active mzn-relay mzn-relay.service /etc/init.d/mzn-relay; then
+        relay_brief=运行中
+    else
+        relay_brief=已停止
+    fi
+}
+
 main_menu() {
+    local summary host relay_brief
+    local -a ui_info tools
+    ui_init
+    menu_tools
     autostart_option=on
     debug_option=off
+    host=$(hostname 2>/dev/null || printf VPS)
+    menu_relay_status
+    if [[ $relay_brief != 未安装 && ${auto_home:-0} == 1 ]] && (( EUID == 0 )) && ! managed_install; then
+        mzn_load relay
+        relay_paths
+        if relay_installed; then relay_menu home; fi
+    fi
     while true; do
-        show_machine
-        if ! runtime_ready; then warn '未检测到可用的服务管理器，安装前请先运行预检。'; fi
-        if (( EUID != 0 )); then warn '安装和维护请使用 root 运行 sh mzn.sh。'; fi
-        if managed_install; then
-            maintenance_menu
-        else
-            installation_menu
+        if (( ! ui_full )); then show_machine; else detect_resources; fi
+        summary="$cpu_count CPU    $((mem_kb/1024)) MiB    $python_arch"
+        if (( ui_full && ui_width >= 62 && available_kb >= 0 )); then
+            summary+="    $memory_label $((available_kb/1024)) MiB"
         fi
+        ui_info=("$host    $ID $VERSION_ID    $init")
+        menu_relay_status
+        if managed_install; then maintenance_menu; else installation_menu; fi
     done
 }

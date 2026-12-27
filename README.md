@@ -1,6 +1,6 @@
 # mzn.sh
 
-面向低配 Linux VPS 的模块化中文管理工具：安装、配置、升级和卸载原生 [Marzban Node](https://github.com/Gozargah/Marzban-node)，以及独立的 [Realm Slim 中转](relay/README.md)。首次启动只下载首页需要的 3 个模块。已有同路径旧版原生节点会直接进入维护菜单。Docker 节点与面板本体由原部署工具维护。
+面向低配 Linux VPS 的模块化中文管理工具：安装、配置、升级和卸载原生 [Marzban Node](https://github.com/Gozargah/Marzban-node)，以及独立的 [Realm Slim 中转](relay/README.md)。新机器打开 Node 菜单只加载 3 个模块。已安装原生节点时进入维护菜单，只装了 Realm 的中转机直接进入中转菜单。Docker 节点与面板本体由原部署工具维护。
 
 **独立中转**：主菜单按 `R`，或运行 `sh mzn.sh --relay`。可单独安装 Realm，也可与已有 Node 并存；支持 IPv4/IPv6/域名目标、TCP/UDP、规则冲突检查、离线缓存和独立启停/回滚。详见 [中转说明及 IPv6 → IIJ 实验](relay/README.md)。
 
@@ -48,7 +48,30 @@ wget -O mzn-panel.sh https://raw.githubusercontent.com/BzKuro/mzn-sh/main/panel/
 
 ## 菜单
 
-首页显示系统与架构、CPU 型号和可见的 cgroup 配额、内存及余量、Swap、磁盘余量、网卡地址、TCP 算法和节点状态。NAT 环境下可能显示内网地址。
+从 v1.3.0 起，Node、Realm 和独立 Panel 默认使用全屏菜单。菜单按终端大小自动调整，短屏可以滚动。查看结果、日志或粘贴证书时会回到普通终端，便于复制和回看。退出菜单会恢复原来的终端画面。
+
+| 操作 | 按键 |
+| --- | --- |
+| 选择并执行 | ↑ / ↓ 移动，Enter 确认。也可以输入编号或字母再按 Enter，支持 `10`、`11`、`12` |
+| 快速移动 | Home / End，Page Up / Page Down |
+| 返回或退出 | Esc、Q，或输入 `0` 后按 Enter |
+| 刷新首页 | F |
+| 系统详情 | Node 首页输入 `I` 再按 Enter |
+| 查看完整列表 | Realm 或 Panel 首页输入 `L` 再按 Enter |
+
+在纯中转机选择 `N` 进入 Node 安装菜单，也可直接执行 `sh mzn.sh --menu`。Node 首页显示本机状态，Xray API 的监听信息只表示端口状态。CPU 型号、cgroup 配额、内存及余量、Swap、磁盘、网卡和 TCP 算法可在系统详情中查看。NAT 环境下可能显示内网地址。
+
+终端小于 30 列或 9 行、`TERM=dumb` 等情况下会使用普通菜单。兼容模式也可手动开启。
+
+```sh
+sh mzn.sh --plain
+sh mzn.sh --plain --relay
+sh mzn-panel.sh --plain
+```
+
+`MZN_PLAIN=1` 可关闭全屏模式，`NO_COLOR=1` 可关闭颜色。交互菜单需要分配 TTY。命令行操作如 `--status`、`--relay check` 和 Panel 的 `--list` 保持文本输出。
+
+### Node 选项
 
 | 按键 | 新机器 | 已安装原生节点 |
 | --- | --- | --- |
@@ -62,13 +85,14 @@ wget -O mzn-panel.sh https://raw.githubusercontent.com/BzKuro/mzn-sh/main/panel/
 | `8` | 准备安装包缓存 | 备份 |
 | `9` | — | 环境预检 |
 | `10` | — | 卸载 |
+| `I` | 系统信息 | 系统信息 |
 | `R` | [Realm 中转管理](relay/README.md) | [Realm 中转管理](relay/README.md) |
 | `U` | 检查管理脚本更新 | 检查管理脚本更新 |
 | `0` | 退出 | 退出 |
 
 ### 首次安装
 
-1. 先按 `2` 检查机器资源和下载连通性。纯 IPv6 的 LXC 可按 `3` 选择 IPv6，并核对 LXC 模式。该模式限制 Xray 的 Go 并行度并跳过宿主机层面的 Swap 和 BBR 配置。
+1. 先按 `2` 检查机器资源和下载连通性。指定本地缓存时会预先核对现有 Node、Xray 安装包的 SHA-256，损坏时会列出文件名并停止预检。纯 IPv6 的 LXC 可按 `3` 选择 IPv6，并核对 LXC 模式。该模式限制 Xray 的 Go 并行度并跳过宿主机层面的 Swap 和 BBR 配置。
 2. 按 `1` 开始。默认管理端口是 TCP 62050（REST）和 62051（Xray API）。入站 Tag 留空会使用面板下发的全部入站。
 3. 从 Marzban 面板「节点设置 → 添加节点 → 显示证书」复制完整的证书 PEM，按提示粘贴或填写证书文件路径。请勿上传面板私钥。
 4. 确认安装并等待本机 REST/TLS 检查。面板添加节点时选 REST，填写相同的两个端口。面板下发配置后，Xray 才会开始监听 API 和代理入站。
@@ -77,6 +101,7 @@ wget -O mzn-panel.sh https://raw.githubusercontent.com/BzKuro/mzn-sh/main/panel/
 
 ### 日常维护
 
+- 已识别的节点若缺少配置、面板证书或 Xray 启动文件，仍可用 `--logs` 查看日志、用 `--stop` 停止服务。
 - 节点配置页按 `s` 统一保存，按 `0` 放弃。应用配置或升级可能短暂影响连接。检查失败时脚本会尝试恢复。Node、Xray、配置各保留上一次可回滚版本。
 - 开机自启和当前运行状态分别控制。Xray 资源参数可自动选档或手动设置，下次启动 Xray 时生效。BBR、Swap 是系统级选项，专用 Swap 关闭后保留文件。
 - 输入 `UNINSTALL` 确认卸载，脚本会先备份再移除原生节点。备份在 `/var/backups/marzban-node-native/`，内含节点私钥。系统软件包、BBR、Swap 与脚本缓存会保留。
@@ -132,7 +157,7 @@ python3 -m pip download --only-binary=:all: --require-hashes --no-deps -r node-c
 
 ## 维护源码
 
-在 `lib/` 中修改节点模块，`lib/relay.sh` 为独立中转模块，在 `panel/ipv6.py` 中维护面板转发，在 `tools/` 中修改入口、加载器和更新逻辑。发布时在 `tools/entry.sh` 中调整 `MZN_VERSION`，保留 LF 换行。在仓库根目录运行下方命令，将源码与生成的 `mzn.sh`、`mzn.sh.sha256`、`panel/mzn-panel.sh` 和 `panel/mzn-panel.sh.sha256` 一起提交。两个入口互不依赖。
+在 `lib/` 中修改节点模块，`lib/relay.sh` 为独立中转模块，在 `panel/ipv6.py` 中维护面板转发，全屏菜单的 Bash 实现在 `tools/tui.sh`，构建时直接写入入口，不增加下载模块。入口、加载器和更新逻辑在 `tools/` 中维护。发布时在 `tools/entry.sh` 中调整 `MZN_VERSION`，保留 LF 换行。在仓库根目录运行下方命令，将源码与生成的 `mzn.sh`、`mzn.sh.sha256`、`panel/mzn-panel.sh` 和 `panel/mzn-panel.sh.sha256` 一起提交。两个入口互不依赖。
 
 ```sh
 python3 tools/build.py
@@ -143,3 +168,17 @@ python3 tools/build.py
 ```sh
 python3 tools/build.py --standalone ../dist/mzn.sh
 ```
+
+
+### 本地回归测试
+
+在未部署 Node 和 Realm 的 Linux 测试环境运行。开发机需要 Python 3.11+，终端交互测试另需 `pexpect`。Node 和 Realm 的菜单本身仅使用 Bash 和常见系统命令。下面的测试使用临时文件和回环端口，不安装服务。
+
+```sh
+python3 tools/test-menu.py
+python3 tools/test-node.py
+python3 tools/test-relay.py
+python3 tools/test-panel.py
+```
+
+如测试机装有 OpenSSL、`systemd-socket-activate` 和 `systemd-socket-proxyd` 且 IPv6 回环可用，可运行 `python3 tools/test-panel.py --loopback` 验证两路 TLS 端口。使用已校验的 Realm 二进制进行真实中转测试见 [Realm 测试说明](relay/README.md)。

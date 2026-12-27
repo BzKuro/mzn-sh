@@ -51,13 +51,36 @@ select_listen_hosts() {
     fi
 }
 
+listen_menu() {
+    local -a ui_info=("当前  $service_host") entries=('1|IPv4|0.0.0.0' '2|IPv6|::')
+    if [[ $1 == setup ]]; then entries+=('3|自动选择'); fi
+    ui_menu "listen_$1" '管理端口监听' 返回 "${entries[@]}"
+    case "$ui_choice" in
+        1) listen_family=ipv4 ;;
+        2) listen_family=ipv6 ;;
+        3) if [[ $1 == setup ]]; then listen_family=; fi ;;
+        0) return ;;
+        *) ui_message '监听选项无效。'; return ;;
+    esac
+    select_listen_hosts
+}
+
 port_taken() {
-    if command -v ss >/dev/null; then
-        [[ -n $(ss -H -ltn "sport = :$1") ]]
-    else
-        # APT 安装 iproute2 后会再检查一次。
-        return 1
+    local sockets file hex
+    local -a files=()
+    if command -v ss >/dev/null && sockets=$(ss -H -ltn "sport = :$1" 2>/dev/null); then
+        [[ -n $sockets ]]
+        return
     fi
+    # Minimal containers may lack iproute2 or block socket diagnostics.
+    # /proc encodes TCP_LISTEN as 0A, with a four-digit hexadecimal port.
+    for file in /proc/net/tcp /proc/net/tcp6; do
+        if [[ -r $file ]]; then files+=("$file"); fi
+    done
+    (( ${#files[@]} )) || return 2
+    printf -v hex '%04X' "$1"
+    awk -v wanted="$hex" '$4=="0A" && substr($2, length($2)-3)==wanted {found=1; exit}
+        END {exit !found}' "${files[@]}"
 }
 
 apply_cgroup_limits() {
@@ -226,14 +249,19 @@ show_machine() {
     printf '  IPv4  %s  ·  TCP %s\n  IPv6  %s\n' "${ipv4:-未检测到}" "${congestion:-未知}" "${ipv6:-未检测到}"
 }
 
-service_active() {
+init_service_active() {
+    local name=$1 unit=$2 script=$3
     case "$init" in
-        systemd) systemctl is-active --quiet "$service" ;;
-        openrc) rc-service "$rc_name" status >/dev/null 2>&1 ;;
-        runit) sv status "/var/service/$rc_name" 2>/dev/null | grep -q '^run:' ;;
-        sysv) "$service_file" status >/dev/null 2>&1 ;;
+        systemd) systemctl is-active --quiet "$unit" ;;
+        openrc) rc-service "$name" status >/dev/null 2>&1 ;;
+        runit) sv status "/var/service/$name" 2>/dev/null | grep -q '^run:' ;;
+        sysv) "$script" status >/dev/null 2>&1 ;;
         *) return 1 ;;
     esac
+}
+
+service_active() {
+    init_service_active "$rc_name" "$service" "$service_file"
 }
 
 service_control() {

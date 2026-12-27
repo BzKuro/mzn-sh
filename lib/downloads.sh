@@ -57,9 +57,17 @@ prepare_cache() {
 }
 
 check_download_endpoint() {
-    local name=$1 url=$2 cached=${3:-}
+    local name=$1 url=$2 cached=${3:-} expected=${4:-}
     if [[ -n $cache_dir && -n $cached && -f $cache_dir/$cached ]]; then
-        printf '%s 有本地缓存，安装时校验。\n' "$name"
+        if archive_matches "$cache_dir/$cached" "$expected"; then
+            printf '%s 本地缓存 SHA-256 校验通过。\n' "$name"
+        else
+            warn "$name 本地缓存校验失败，请重新准备 $cached。"
+            return 2
+        fi
+    elif ! command -v curl >/dev/null; then
+        warn "未安装 curl，跳过 $name 在线检查。"
+        return 0
     elif curl --fail --location --silent --head --proto '=https' --proto-redir '=https' \
         --connect-timeout 4 --max-time 9 --output /dev/null "$url"; then
         printf '%s 可访问。\n' "$name"
@@ -70,7 +78,7 @@ check_download_endpoint() {
 }
 
 show_preflight() {
-    local github_available=1 path
+    local github_available=1 path cached_error=0 rc
     printf '系统 %s %s，架构 %s，服务管理器 %s，包管理器 %s。\n' "$ID" "$VERSION_ID" "$python_arch" "$init" "$pkg_manager"
     if ! runtime_ready; then warn '安装需要 systemd、OpenRC、runit 或带 update-rc.d 的 SysVinit。'; fi
     detect_resources
@@ -93,12 +101,13 @@ show_preflight() {
         if [[ -d $path ]]; then df -Ph -- "$path"; fi
     done
     if [[ -z $xray_archive ]]; then warn '此架构暂缺已校验的 Node 依赖和 Xray 安装包。'; return; fi
-    if ! command -v curl >/dev/null; then
-        warn 'curl 尚未安装，跳过下载连通性检查。'
-        return
-    fi
-    check_download_endpoint 'Node 源码' "$node_url" "$node_archive" || github_available=0
-    check_download_endpoint 'Xray 发布文件' "$xray_url" "$xray_archive" || github_available=0
+    check_download_endpoint 'Node 源码' "$node_url" "$node_archive" "$node_hash" || {
+        rc=$?; if (( rc == 2 )); then cached_error=1; else github_available=0; fi
+    }
+    check_download_endpoint 'Xray 发布文件' "$xray_url" "$xray_archive" "$xray_hash" || {
+        rc=$?; if (( rc == 2 )); then cached_error=1; else github_available=0; fi
+    }
+    if (( cached_error )); then die '安装缓存损坏或版本不匹配，预检未通过。'; fi
     if (( ! github_available )); then
         warn 'GitHub 不可达时，在有 GitHub 出口的机器运行 --prepare-cache，再在 VPS 使用 --cache-dir。'
     fi

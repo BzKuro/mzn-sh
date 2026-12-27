@@ -36,6 +36,7 @@ def build():
     parser.add_argument("--standalone", type=Path, help="Also write a standalone Node/Realm script outside the repository")
     args = parser.parse_args()
     entry = (TOOLS / "entry.sh").read_text(encoding="utf-8")
+    entry += "\n" + (TOOLS / "tui.sh").read_text(encoding="utf-8") + "\n"
     panel = (ROOT / "panel/ipv6.py").read_bytes()
     compile(panel, "panel/ipv6.py", "exec")
     modules = {p.stem: p for p in sorted(LIB.glob("*.sh"))}
@@ -74,6 +75,7 @@ def build():
         '    exit 0\n'
         'fi\n'
         "command -v python3 >/dev/null 2>&1 || { printf '%s\\n' '面板工具需要 Python 3.8+。' >&2; exit 1; }\n"
+        'export MZN_PANEL_VERSION\n'
         'exec python3 -I -c ' + shlex.quote(panel.decode("utf-8")) + ' "$@"\n'
     )
     panel_path = ROOT / "panel/mzn-panel.sh"
