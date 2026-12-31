@@ -1,7 +1,7 @@
 #!/bin/sh
 # shellcheck shell=bash
 # 低配 VPS 原生 Marzban Node 与 Realm 中转管理工具。
-MZN_VERSION=1.3.0
+MZN_VERSION=1.3.1
 if [ "$#" = 1 ] && { [ "$1" = --version ] || [ "$1" = -V ]; }; then
     printf 'mzn.sh v%s\n' "$MZN_VERSION"
     exit 0

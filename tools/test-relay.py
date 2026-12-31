@@ -185,6 +185,10 @@ def validation_test(work):
         ("bad-host", [("bad", 1, "::", 41441, 'host\"evil', 443, "tcp")]),
         ("bad-port", [("bad", 1, "::", 65536, "host.test", 443, "tcp")]),
         ("loop", [("bad", 1, "::", 41441, "::1", 41441, "tcp")]),
+        ("expanded-loop", [("bad", 1, "::", 41441, "0:0:0:0:0:0:0:1", 41441, "tcp")]),
+        ("uppercase-localhost", [("bad", 1, "dual", 41441, "LOCALHOST", 41441, "tcp")]),
+        ("expanded-same-address", [("bad", 1, "2001:db8::1", 41441, "2001:0db8:0:0:0:0:0:1", 41441, "tcp")]),
+        ("expanded-wildcard-target", [("bad", 1, "::", 41441, "0:0:0:0:0:0:0:0", 31441, "tcp")]),
     ]:
         rules_file(f, entries)
         result = shell('relay_validate "$1"', f, check=False)
@@ -250,11 +254,12 @@ def editing_test(work):
     harness = r'''
 relay_conf=$1; relay_name=$(id -gn)
 relay_work=; relay_txn=; relay_tx_started=0; relay_bin_tx=0; relay_installing=0
-relay_active(){ return 0; }
+running=yes
+relay_active(){ [[ $running == yes ]]; }
 relay_boot_state(){ echo on; }
-relay_control(){ echo "$1" >>"$relay_conf/changes"; }
+relay_control(){ echo "$1" >>"$relay_conf/changes"; if [[ $1 == stop ]]; then running=no; else running=yes; fi; }
 relay_socket(){ [[ $2 == 40829 ]]; }
-relay_start_checked(){ echo started >>"$relay_conf/changes"; }
+relay_start_checked(){ echo started >>"$relay_conf/changes"; running=yes; }
 relay_boot(){ :; }
 trap relay_cleanup EXIT
 '''
@@ -277,6 +282,179 @@ trap relay_cleanup EXIT
     shell(harness + "relay_change_rule remove 1", d)
     assert rules.read_text().splitlines()[2:] == [before.decode().splitlines()[2]]
     print("PASS: numeric names, final record, idempotence, pre-stop conflict check and repair history")
+
+
+def durable_transactions(work):
+    """Inject failures into exact shell transactions; never touch service manager paths."""
+    d = work / "durable"
+    d.mkdir()
+    conf, app, state = d/"conf", d/"app", d/"state"
+    for directory in (conf, app, state):
+        directory.mkdir()
+    old, new = conf/"rules.tsv", d/"candidate"
+    history = conf/"rules.previous"
+    config = conf/"config.toml"
+    binary, prior_binary, candidate_binary = app/"realm", app/"realm.previous", d/"new-realm"
+    running, boot = d/"running", d/"boot"
+    rows = [("old", 1, "::", 41441, "2001:db8::20", 31441, "tcp")]
+    rules_file(old, rows)
+    rules_file(new, [("new", 1, "::", 41442, "2001:db8::21", 31442, "tcp")])
+    rules_file(history, [("history", 1, "::", 41443, "2001:db8::22", 31443, "tcp")])
+    config.write_text(render(old))
+    for path, payload in [(binary, "old"), (prior_binary, "history"), (candidate_binary, "new")]:
+        path.write_text("#!/bin/sh\necho " + payload + "\n")
+        path.chmod(0o755)
+    originals = {p: p.read_bytes() for p in (old, config, history, binary, prior_binary)}
+    running.touch()
+    boot.write_text("on")
+    harness = r"""
+base=$1; relay_conf=$base/conf; relay_app=$base/app; relay_state=$base/state; relay_name=$(id -gn)
+relay_work=; relay_txn=; relay_bin_txn=; relay_tx_started=0; relay_bin_tx=0; relay_installing=0
+relay_active(){ [[ -f $base/running ]]; }
+relay_control(){ case "$1" in stop) rm -f "$base/running";; start) touch "$base/running";; esac; }
+relay_boot_state(){ cat "$base/boot"; }
+relay_boot(){ printf '%s' "$1" >"$base/boot"; }
+relay_ports(){ :; }
+relay_start_checked(){ touch "$base/running"; }
+trap relay_cleanup EXIT
+"""
+    def recover(kind, stopped=False):
+        ready = shell(harness + ('relay_keep_stopped; relay_control stop; ' if stopped else '') +
+                      f'relay_restore_txn "$relay_{"conf" if kind == "rules" else "app"}/.pending-{kind}" {kind}', d)
+        assert ready.returncode == 0
+        assert not (conf/".pending-rules").exists()
+        assert not (app/".pending-binary").exists()
+        assert all(p.read_bytes() == content for p, content in originals.items())
+        assert running.exists() != stopped and boot.read_text() == "on"
+
+    rule_fault = r"""
+relay_start_checked(){ if grep -q '41442' "$1"; then return 1; fi; touch "$base/running"; }
+mv(){ if [[ "$*" == *'.pending-rules/config.prev'* ]]; then return 1; fi; command mv "$@"; }
+relay_apply "$base/candidate"
+"""
+    result = shell(harness + rule_fault, d, check=False)
+    pending = conf/".pending-rules"
+    assert result.returncode and (pending/"config.prev").read_bytes() == originals[config], result
+    assert "保留事务" in result.stderr
+    assert not running.exists()
+    recover("rules")
+
+    # Abrupt interruption after a live file replacement (no shell EXIT trap).
+    crash = r"""
+mv(){ command mv "$@" || return; if [[ "$*" == *'.pending-rules/config.live'* ]]; then kill -KILL "$BASHPID"; fi; }
+relay_apply "$base/candidate"
+"""
+    result = shell(harness + crash, d, check=False)
+    assert result.returncode == -9 and (pending/"config.prev").read_bytes() == originals[config], result
+    recover("rules", stopped=True)
+    running.touch()
+
+    binary_fault = r"""
+relay_start_checked(){ if grep -q 'echo new' "$relay_app/realm"; then return 1; fi; touch "$base/running"; }
+mv(){ if [[ "$*" == *'.pending-binary/installed.prev'* ]]; then return 1; fi; command mv "$@"; }
+relay_replace_binary "$base/new-realm"
+"""
+    result = shell(harness + binary_fault, d, check=False)
+    binary_pending = app/".pending-binary"
+    assert result.returncode and (binary_pending/"installed.prev").read_bytes() == originals[binary], result
+    assert not running.exists()
+    recover("binary")
+    print("PASS: failed rule/binary rename retains old data, second process restores exact history; SIGKILL and explicit stop")
+
+
+def supervisor_restart(work):
+    d = work/"supervisor"
+    d.mkdir()
+    rules, config, candidate = d/"rules.tsv", d/"config.toml", d/"candidate"
+    rules_file(rules, [("old", 1, "::", 41441, "2001:db8::20", 31441, "tcp")])
+    rules_file(candidate, [("new", 1, "::", 41442, "2001:db8::21", 31442, "tcp")])
+    config.write_text(render(rules))
+    old = (rules.read_bytes(), config.read_bytes())
+    harness = r"""
+relay_conf=$1; relay_name=$(id -gn); relay_init=systemd
+relay_work=; relay_txn=; relay_bin_txn=; relay_tx_started=0; relay_bin_tx=0; relay_installing=0
+systemctl(){ if [[ $1 == show ]]; then printf 'ActiveState=%s\n' "$(cat "$relay_conf/state")"; else return 1; fi; }
+relay_active(){ [[ $(cat "$relay_conf/state") == active ]]; }
+relay_control(){ [[ $1 == stop ]] || return 1; echo stop >>"$relay_conf/events"; echo inactive >"$relay_conf/state"; }
+relay_boot_state(){ echo on; }
+relay_boot(){ :; }
+relay_ports(){ :; }
+relay_start_checked(){
+  if grep -q '41442' "$1"; then
+    echo activating >"$relay_conf/state"; echo failed-new >>"$relay_conf/events"; return 1
+  fi
+  echo active >"$relay_conf/state"; echo started-old >>"$relay_conf/events"
+}
+trap relay_cleanup EXIT
+"""
+    (d/"state").write_text("activating\n")
+    result = shell(harness + 'if relay_active; then exit 2; fi; relay_running_intent; relay_stop_barrier', d)
+    assert (d/"events").read_text() == "stop\n" and (d/"state").read_text().strip() == "inactive", result
+    (d/"events").unlink()
+    (d/"state").write_text("activating\n")
+    result = shell(harness + 'relay_apply "$relay_conf/candidate"', d, check=False)
+    assert result.returncode and (rules.read_bytes(), config.read_bytes()) == old, result
+    assert (d/"events").read_text().splitlines() == ["stop", "failed-new", "stop", "started-old"]
+    assert (d/"state").read_text().strip() == "active" and not (d/".pending-rules").exists()
+    result = shell(harness + 'relay_control(){ :; }; echo activating >"$relay_conf/state"; relay_stop_barrier', d, check=False)
+    assert result.returncode, result
+    print("PASS: pending supervisor auto-restart is stopped before replacement and recovery; unknown stop is rejected")
+
+
+def recovery_paths(work):
+    d = work / "recovery"
+    d.mkdir()
+    conf, app, state = d/"conf", d/"app", d/"state"
+    for directory in (conf, app, state):
+        directory.mkdir()
+    rule, config, previous = conf/"rules.tsv", conf/"config.toml", conf/"rules.previous"
+    unit = d/"unit"
+    marker = "# Managed by mzn-relay installer."
+    unit.write_text(marker + "\n")
+    (app/"managed").write_text(marker + "\n")
+    (app/"realm").write_text("#!/bin/sh\necho test\n")
+    (app/"realm").chmod(0o755)
+    rows = [("old", 1, "::", 41441, "2001:db8::20", 31441, "tcp")]
+    rules_file(rule, rows)
+    boot = d/"boot"
+    boot.write_text("off")
+    harness = r"""
+base=$1; relay_conf=$base/conf; relay_app=$base/app; relay_state=$base/state; relay_unit=$base/unit
+relay_marker='# Managed by mzn-relay installer.'; relay_name=$(id -gn)
+relay_work=; relay_txn=; relay_bin_txn=; relay_tx_started=0; relay_bin_tx=0; relay_installing=0
+relay_active(){ [[ -f $base/running ]]; }
+relay_control(){ case "$1" in stop) rm -f "$base/running";; start) touch "$base/running";; esac; }
+relay_boot_state(){ cat "$base/boot"; }
+relay_boot(){ printf '%s' "$1" >"$base/boot"; }
+relay_ports(){ :; }
+relay_start_checked(){ touch "$base/running"; }
+trap relay_cleanup EXIT
+"""
+    result = shell(harness + 'relay_identity; if relay_installed; then exit 1; fi; relay_apply "$relay_conf/rules.tsv"; relay_installed', d)
+    assert config.read_text() == render(rule) and not (d/"running").exists() and boot.read_text() == "off", result
+    rules_file(previous, [("previous", 1, "::", 41442, "2001:db8::21", 31442, "tcp")])
+    prev = previous.read_bytes()
+    rule.unlink()
+    result = shell(harness + 'relay_identity; if relay_installed; then exit 1; fi; relay_apply "$relay_conf/rules.previous"', d)
+    assert rule.read_bytes() == prev and not (d/"running").exists() and boot.read_text() == "off", result
+    # A known unsafe legacy rule must be removable/disabled without enabling it.
+    rules_file(rule, [("legacy", 1, "::", 41441, "0:0:0:0:0:0:0:1", 41441, "tcp")])
+    config.write_text(shell('relay_render "$1"', rule).stdout)
+    unsafe_rules, unsafe_config = rule.read_bytes(), config.read_bytes()
+    (d/"running").touch()
+    boot.write_text("on")
+    # Failed correction cannot restart the newly recognized self-loop.
+    rejected = shell(harness + 'relay_start_checked(){ return 1; }; relay_apply "$relay_conf/rules.previous"', d, check=False)
+    assert rejected.returncode and rule.read_bytes() == unsafe_rules and config.read_bytes() == unsafe_config
+    assert not (d/"running").exists() and boot.read_text() == "off" and not (conf/".pending-rules").exists()
+    shell(harness + 'relay_validate "$relay_conf/rules.tsv" legacy; relay_change_rule disable legacy', d)
+    assert "legacy\t0\t" in rule.read_text() and "endpoints" not in config.read_text()
+    assert not (d/"running").exists() and boot.read_text() == "off"
+    # A non-owned/non-protected parent must not be considered a valid installation.
+    conf.chmod(0o777)
+    result = shell(harness + 'relay_identity; if relay_installed; then exit 1; fi', d)
+    conf.chmod(0o755)
+    print("PASS: trusted identity despite missing config/rules, rebuild/rollback keep stopped/autostart off, old loop can be disabled, untrusted dir rejected")
 
 
 def diagnostics_test(work):
@@ -319,6 +497,9 @@ if __name__ == "__main__":
         validation_test(work)
         rollback_test(work)
         editing_test(work)
+        durable_transactions(work)
+        supervisor_restart(work)
+        recovery_paths(work)
         diagnostics_test(work)
         if args.realm:
             real_test(args.realm.resolve(), work)

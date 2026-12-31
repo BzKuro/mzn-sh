@@ -103,19 +103,28 @@ apply_cgroup_limits() {
     while [[ $directory == "$mount_point" || $directory == "$mount_point/"* ]]; do
         if [[ -n $memory_key && -r $directory/$memory_key ]]; then
             raw=$(<"$directory/$memory_key")
-            if [[ $raw =~ ^[0-9]{1,19}$ ]]; then
-                limit=$((raw / 1024))
-                if (( limit <= mem_kb )); then
-                    mem_kb=$limit
-                    if (( limit < host_mem_kb )); then available_kb=-1; fi
-                    if [[ -r $directory/$usage_key ]]; then
-                        raw=$(<"$directory/$usage_key")
-                        if [[ $raw =~ ^[0-9]{1,19}$ ]]; then
-                            available_kb=$((limit - raw / 1024))
-                            if (( available_kb < 0 )); then available_kb=0; fi
-                            memory_label=配额余量
-                        fi
+            # cgroup v1 commonly uses a near-LONG_MAX unlimited sentinel.
+            # The parent's remaining quota can be smaller than the child's
+            # even when the child's memory limit is the smaller capacity.
+            if [[ $raw =~ ^[0-9]{1,18}$ ]]; then
+                limit=$((10#$raw / 1024))
+                if (( limit < mem_kb )); then mem_kb=$limit; fi
+                if [[ -r $directory/$usage_key ]]; then
+                    raw=$(<"$directory/$usage_key")
+                else
+                    raw=
+                fi
+                if [[ $raw =~ ^[0-9]{1,18}$ ]]; then
+                    local headroom=$((limit - 10#$raw / 1024))
+                    if (( headroom < 0 )); then headroom=0; fi
+                    if (( available_kb >= 0 && headroom < available_kb )); then
+                        available_kb=$headroom
+                        memory_label=配额余量
                     fi
+                else
+                    # Unknown usage on a finite ancestor means we cannot
+                    # claim an exact nonnegative headroom from another layer.
+                    available_kb=-1
                 fi
             fi
         fi
@@ -152,7 +161,7 @@ detect_resources() {
         /^MemTotal:/     { ram=$2 }
         /^MemAvailable:/ { available=$2 }
         /^SwapTotal:/    { swap=$2 }
-        END { print ram+0, available+0, swap+0 }
+        END { print ram+0, (available=="" ? -1 : available+0), swap+0 }
     ' /proc/meminfo)
     host_mem_kb=$mem_kb
     swap_limit_kb=-1

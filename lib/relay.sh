@@ -107,6 +107,26 @@ relay_ipv6() {
     done
     if (( comp )); then (( count < 8 )); else (( count == 8 )); fi
 }
+# Normalize only for checking; retain the user's address spelling in rules.
+relay_ipv6_normal() {
+    local ip=${1,,} left right part zeros group
+    local -a groups=() tail=()
+    relay_ipv6 "$ip" || return 1
+    if [[ $ip == *::* ]]; then
+        left=${ip%%::*}; right=${ip#*::}
+        if [[ -n $left ]]; then IFS=: read -ra groups <<<"$left"; fi
+        if [[ -n $right ]]; then IFS=: read -ra tail <<<"$right"; fi
+        zeros=$((8-${#groups[@]}-${#tail[@]}))
+        for ((part=0; part<zeros; part++)); do groups+=(0); done
+        groups+=("${tail[@]}")
+    else
+        IFS=: read -ra groups <<<"$ip"
+    fi
+    for group in "${groups[@]}"; do printf '%04x' "$((16#$group))"; done
+}
+relay_canonical_host() {
+    if relay_ipv6 "$1"; then relay_ipv6_normal "$1"; else printf '%s' "${1,,}"; fi
+}
 relay_host() {
     local host=$1 item
     [[ $host != *[[:cntrl:]]* ]] || return 1
@@ -137,7 +157,7 @@ relay_count() { awk -F '\t' 'NR>2 && $2==1 {n++} END {print n+0}' "$1"; }
 relay_rule() { awk -F '\t' -v key="$2" 'NR>2 && (":" $1)==(":" key) {print; found=1; exit} END {if (!found) exit 1}' "$1"; }
 relay_dns_mode() { sed -n '2s/^# dns=//p' "$1"; }
 relay_validate() {
-    local file=$1 n state bind lp host rp proto extra threshold
+    local file=$1 legacy=${2:-strict} n state bind lp host rp proto extra threshold addr listen
     local -A names=() ports=()
     [[ $(sed -n '1p' "$file") == '# mzn-relay rules v1' ]] || die '规则文件格式损坏。'
     case "$(relay_dns_mode "$file")" in ipv4_and_ipv6|ipv4_only|ipv6_only) ;; *) die 'DNS 模式无效。';; esac
@@ -152,10 +172,17 @@ relay_validate() {
         [[ $bind == dual ]] || relay_ipv4 "$bind" || relay_ipv6 "$bind" || die "监听地址无效：$bind"
         relay_port "$lp" && relay_port "$rp" || die "端口无效：$n"
         (( lp >= threshold )) || die "监听端口 $lp 需要额外权限。为兼容低配 LXC，请使用 $threshold 或以上端口（通常为 1024）。"
-        relay_host "$host" && [[ $host != 0.0.0.0 && $host != :: ]] || die "目标地址无效：$host"
+        relay_host "$host" || die "目标地址无效：$host"
+        addr=$(relay_canonical_host "$host")
+        listen=$(relay_canonical_host "$bind")
         case "$proto" in tcp|udp|both) ;; *) die "协议无效：$proto";; esac
-        if [[ $lp == "$rp" && ( $host == "$bind" || $host == ::1 || $host == 127.* || $host == localhost ) ]]; then
-            die "疑似转发回自身端口：$n"
+        # Old syntax can be read for edit/remove/disable, but a new live
+        # candidate must never re-enable an equivalent loop or wildcard target.
+        if [[ $legacy != legacy ]]; then
+            [[ $addr != 0.0.0.0 && $addr != 00000000000000000000000000000000 ]] || die "目标地址无效：$host"
+            if [[ $state == 1 && $lp == "$rp" && ( $addr == "$listen" || $addr == 00000000000000000000000000000001 || $addr == 127.* || $addr == localhost ) ]]; then
+                die "疑似转发回自身端口：$n"
+            fi
         fi
         if [[ $state == 1 ]]; then
             # Conservative across IP families and protocols to avoid wildcard binding conflicts.
@@ -189,13 +216,35 @@ relay_detect_init() {
         relay_init=sysv
     fi
 }
+relay_protected() {
+    local mode
+    [[ ! -L $1 && -O $1 ]] || return 1
+    mode=$(stat -c %a -- "$1") || return 1
+    [[ $mode =~ ^[0-7]{3,4}$ ]] && (( (8#$mode & 022) == 0 ))
+}
+relay_owned_dir() { [[ -d $1 ]] && relay_protected "$1"; }
+relay_owned_file() { [[ -f $1 ]] && relay_protected "$1"; }
+relay_file_or_absent() {
+    if [[ -e $1 || -L $1 ]]; then relay_owned_file "$1"; fi
+}
+relay_identity() {
+    relay_owned_dir "$relay_app" && relay_owned_file "$relay_app/managed" &&
+        [[ $(cat "$relay_app/managed") == "$relay_marker" ]] &&
+        relay_owned_file "$relay_unit" && grep -qxF "$relay_marker" "$relay_unit"
+}
 relay_installed() {
-    [[ -d $relay_app && ! -L $relay_app && -d $relay_conf && ! -L $relay_conf &&
-       -d $relay_state && ! -L $relay_state && -f $relay_app/managed && ! -L $relay_app/managed &&
-       $(cat "$relay_app/managed") == "$relay_marker" && -x $relay_app/realm &&
-       -f $relay_conf/rules.tsv && ! -L $relay_conf/rules.tsv && -f $relay_conf/config.toml &&
-       ! -L $relay_conf/config.toml && -f $relay_unit && ! -L $relay_unit ]] &&
-        grep -qxF "$relay_marker" "$relay_unit"
+    relay_identity && relay_owned_dir "$relay_conf" && relay_owned_dir "$relay_state" &&
+        relay_owned_file "$relay_app/realm" && [[ -x $relay_app/realm ]] &&
+        relay_owned_file "$relay_conf/rules.tsv" && relay_owned_file "$relay_conf/config.toml"
+}
+relay_has_pending() {
+    [[ -e $relay_conf/.pending-rules || -L $relay_conf/.pending-rules ||
+       -e $relay_app/.pending-binary || -L $relay_app/.pending-binary ]]
+}
+relay_pending_warning() {
+    if relay_has_pending; then
+        warn "有尚待恢复的中转事务；查看日志和停止仍可用，请确认后使用 repair 恢复。"
+    fi
 }
 relay_active() {
     case "$relay_init" in
@@ -216,6 +265,47 @@ relay_control() {
         sysv) "$relay_unit" "$1" 9>&- ;;
         *) return 1 ;;
     esac
+}
+# An auto-restart queued by a supervisor is not the same as a stopped
+# service. In particular systemd is-active is false while auto-restart waits.
+relay_systemd_state() {
+    local result
+    result=$(systemctl show "$relay_name.service" -p ActiveState) || return 1
+    [[ $result == ActiveState=* ]] || return 1
+    printf '%s' "${result#ActiveState=}"
+}
+relay_running_intent() {
+    local state
+    case "${relay_init:-mock}" in
+        systemd)
+            state=$(relay_systemd_state) || return 2
+            case "$state" in active|activating|reloading) return 0 ;;
+                inactive|failed|deactivating) return 1 ;; *) return 2 ;; esac ;;
+        runit)
+            state=$(sv status "/var/service/$relay_name" 2>/dev/null) || return 2
+            case "$state" in run:*|*'want up'*) return 0 ;; down:*) return 1 ;; *) return 2 ;; esac ;;
+        *) if relay_active; then return 0; else return 1; fi ;;
+    esac
+}
+relay_stop_barrier() {
+    local state
+    if ! relay_control stop; then
+        # Some OpenRC versions report already-stopped as an error. Only the
+        # explicit normal stopped status is an acceptable fallback.
+        [[ ${relay_init:-mock} == openrc ]] || return 1
+        state=$(LC_ALL=C RC_NOCOLOR=yes rc-service "$relay_name" status 2>&1 || true)
+        [[ $state =~ status:[[:space:]]*stopped[[:space:]]*$ ]] || return 1
+    fi
+    case "${relay_init:-mock}" in
+        systemd)
+            state=$(relay_systemd_state) || return 1
+            [[ $state == inactive || $state == failed ]] || return 1 ;;
+        runit)
+            state=$(sv status "/var/service/$relay_name" 2>/dev/null) || return 1
+            [[ $state == down:* && $state != *'want up'* ]] || return 1 ;;
+        *) if relay_active; then return 1; fi ;;
+    esac
+    return 0
 }
 relay_boot_state() {
     case "$relay_init" in
@@ -488,71 +578,201 @@ relay_list() {
     done < <(relay_rows "$relay_conf/rules.tsv")
 }
 relay_status() {
-    if ! relay_installed; then printf '未检测到完整的本脚本 Realm 安装（%s）。\n' "$relay_init"; return; fi
-    "$relay_app/realm" --version
+    if ! relay_identity; then printf '未检测到本脚本 Realm 安装（%s）。\n' "$relay_init"; return; fi
+    if relay_owned_file "$relay_app/realm" && [[ -x $relay_app/realm ]]; then
+        "$relay_app/realm" --version || warn 'Realm 二进制异常。'
+    else
+        warn 'Realm 二进制缺失。'
+    fi
     if relay_active; then printf '服务：运行中\n'; else printf '服务：已停止\n'; fi
-    printf '自启：%s · 服务管理器：%s · 启用规则：%s\n' "$(relay_boot_state)" "$relay_init" "$(relay_count "$relay_conf/rules.tsv")"
-    relay_list
+    printf '自启：%s · 服务管理器：%s\n' "$(relay_boot_state)" "$relay_init"
+    relay_pending_warning
+    if ! relay_installed; then warn '安装文件不完整；可查看日志、停止服务、修复生成配置或恢复规则。'; fi
+    if relay_owned_dir "$relay_conf" && relay_owned_file "$relay_conf/rules.tsv"; then
+        printf '启用规则：%s\n' "$(relay_count "$relay_conf/rules.tsv")"
+        relay_list
+    fi
 }
 relay_backup() {
-    local dir=/var/backups/mzn-relay destination
+    local dir=/var/backups/mzn-relay destination file
+    relay_owned_dir "$relay_conf" || die '规则目录不安全。'
+    local -a files=()
+    for file in rules.tsv config.toml; do
+        relay_file_or_absent "$relay_conf/$file" || die "备份文件不安全：$file"
+        if relay_owned_file "$relay_conf/$file"; then files+=("$file"); fi
+    done
+    (( ${#files[@]} )) || die '没有可备份的规则或生成配置。'
     [[ ! -L $dir ]] || die "备份目录为符号链接：$dir"
     install -d -m 0700 "$dir"
     destination=$(mktemp "$dir/relay-$(date +%Y%m%d-%H%M%S).XXXXXX.tar.gz")
-    tar -czf "$destination" -C "$relay_conf" rules.tsv config.toml || { rm -f -- "$destination"; die '备份失败。'; }
+    tar -czf "$destination" -C "$relay_conf" "${files[@]}" || { rm -f -- "$destination"; die '备份失败。'; }
     printf '已备份：%s\n' "$destination"
 }
-relay_restore_txn() {
-    # Only our service/file paths. Preserve previous running and boot state.
-    relay_control stop >/dev/null 2>&1 || true
-    install -m 0640 -g "$relay_name" "$relay_txn/config.prev" "$relay_conf/config.toml" || warn '无法恢复旧配置。'
-    install -m 0600 "$relay_txn/rules.prev" "$relay_conf/rules.tsv" || warn '无法恢复旧规则。'
-    relay_boot "$relay_was_boot" >/dev/null 2>&1 || warn '无法恢复中转自启状态。'
-    if [[ $relay_was_active == yes ]]; then
-        relay_start_checked "$relay_conf/rules.tsv" || warn '旧规则恢复后中转未正常启动，请检查日志。'
+# Persist previous bytes and boot/running state before touching the service.
+# Recovery uses same-directory rename, not a second copy that can fail on ENOSPC.
+# A hash also recognizes a file already restored by an interrupted recovery.
+relay_snapshot() {
+    local txn=$1 source=$2 name=$3 sum
+    relay_file_or_absent "$source" || die "事务文件不安全：$source"
+    if relay_owned_file "$source"; then
+        cp -p -- "$source" "$txn/$name"
+        sum=$(sha256sum <"$txn/$name")
+        printf '%s\n' "${sum%% *}" >"$txn/$name.sha"
+    else
+        printf '%s\n' '-' >"$txn/$name.sha"
     fi
-    warn '已尝试恢复上一次规则与服务状态。'
+}
+relay_snapshot_state() {
+    local txn=$1 boot rc
+    boot=$(relay_boot_state)
+    [[ $boot == on || $boot == off ]] || die '不能确定原中转自启状态。'
+    printf '%s\n' "$boot" >"$txn/boot"
+    if relay_running_intent; then
+        touch "$txn/resume"
+    else
+        rc=$?; (( rc == 1 )) || die '无法确定中转原运行状态。'
+    fi
+    printf '%s\n' 'mzn-relay transaction v1' >"$txn/format"
+}
+relay_finish_txn() {
+    local txn=$1 done=$1.done
+    if [[ -e $done || -L $done ]]; then
+        relay_owned_dir "$done" && rm -rf -- "$done" || return 1
+    fi
+    mv -T -- "$txn" "$done" || return 1
+    rm -rf -- "$done" || warn "事务已完成，临时目录待清理：$done"
+}
+relay_restore_file() {
+    local txn=$1 target=$2 name=$3 expected actual
+    relay_owned_file "$txn/$name.sha" && relay_file_or_absent "$target" || return 1
+    expected=$(cat "$txn/$name.sha") || return 1
+    if [[ $expected == - ]]; then
+        [[ ! -e $txn/$name && ! -L $txn/$name ]] || return 1
+        rm -f -- "$target" || return 1
+        return 0
+    fi
+    [[ $expected =~ ^[a-f0-9]{64}$ ]] || return 1
+    if [[ -e $txn/$name || -L $txn/$name ]]; then
+        relay_owned_file "$txn/$name" || return 1
+        actual=$(sha256sum <"$txn/$name") || return 1
+        [[ ${actual%% *} == "$expected" ]] || return 1
+        mv -fT -- "$txn/$name" "$target" || return 1
+    fi
+    relay_owned_file "$target" || return 1
+    actual=$(sha256sum <"$target") || return 1
+    [[ ${actual%% *} == "$expected" ]]
+}
+relay_restore_txn() {
+    local txn=$1 kind=$2 boot failed=0
+    relay_owned_dir "$txn" && relay_owned_file "$txn/format" &&
+        [[ $(cat "$txn/format") == 'mzn-relay transaction v1' ]] &&
+        relay_owned_file "$txn/boot" && relay_file_or_absent "$txn/resume" ||
+        { warn "事务标识不安全，保留现场：$txn"; return 1; }
+    boot=$(cat "$txn/boot") || return 1
+    [[ $boot == on || $boot == off ]] || return 1
+    relay_stop_barrier || { warn '不能确认中转已停止，保留待恢复事务。'; return 1; }
+    case "$kind" in
+        rules)
+            relay_restore_file "$txn" "$relay_conf/config.toml" config.prev || failed=1
+            relay_restore_file "$txn" "$relay_conf/rules.tsv" rules.prev || failed=1
+            relay_restore_file "$txn" "$relay_conf/rules.previous" history.prev || failed=1
+            ;;
+        binary)
+            relay_restore_file "$txn" "$relay_app/realm" installed.prev || failed=1
+            relay_restore_file "$txn" "$relay_app/realm.previous" history.prev || failed=1
+            ;;
+        *) return 1 ;;
+    esac
+    if (( failed )); then warn "旧文件恢复未完成，保留事务以便重试：$txn"; return 1; fi
+    if ! relay_owned_file "$relay_conf/rules.tsv" ||
+       ! (relay_validate "$relay_conf/rules.tsv") >/dev/null 2>&1; then
+        # Restored old bytes with missing or unsafe rules must not be started.
+        relay_boot off || { warn "不能关闭不安全的旧规则自启，保留事务：$txn"; return 1; }
+        relay_finish_txn "$txn" || return 1
+        warn '旧文件已恢复，但规则缺失或不安全，中转保持停止且关闭自启。请修正规则或回滚。'
+        return 0
+    fi
+    relay_boot "$boot" || { warn "原自启状态恢复失败，保留事务：$txn"; return 1; }
+    if [[ -f $txn/resume ]]; then
+        relay_start_checked "$relay_conf/rules.tsv" ||
+            { warn "旧文件已恢复，但中转未启动，保留事务：$txn；可先用 stop 保持停止，再确认 repair。"; return 1; }
+    else
+        relay_stop_barrier || { warn "不能确认中转已停止，保留事务：$txn"; return 1; }
+    fi
+    relay_finish_txn "$txn" || { warn "恢复已执行，但事务结束失败：$txn"; return 1; }
+    printf '已恢复旧中转文件及原运行、自启状态。\n'
+}
+relay_recover_pending() {
+    local txn kind
+    for kind in rules binary; do
+        if [[ $kind == rules ]]; then txn=$relay_conf/.pending-rules; else txn=$relay_app/.pending-binary; fi
+        if [[ -e $txn || -L $txn ]]; then
+            relay_restore_txn "$txn" "$kind" ||
+                die "中转恢复未完成，请先检查日志和保留的 $txn；未覆盖恢复资料。"
+        fi
+    done
+}
+relay_keep_stopped() {
+    # An explicit emergency stop must remain stopped on later recovery.
+    local txn
+    for txn in "$relay_conf/.pending-rules" "$relay_app/.pending-binary"; do
+        if ! relay_owned_dir "${txn%/*}"; then continue; fi
+        if [[ -e $txn || -L $txn ]]; then
+            if ! relay_owned_dir "$txn" || ! relay_file_or_absent "$txn/resume" ||
+               ! rm -f -- "$txn/resume"; then
+                warn "无法记录保持停止，请先检查待恢复事务：$txn"
+            fi
+        fi
+    done
 }
 relay_apply() {
-    local candidate=$1 old_count new_count changed=yes
+    local candidate=$1 old_count=-1 new_count changed=yes pending
     relay_validate "$candidate"
     if cmp -s "$candidate" "$relay_conf/rules.tsv" && relay_render "$candidate" | cmp -s - "$relay_conf/config.toml"; then printf '规则没有变化。\n'; return; fi
+    pending=$relay_conf/.pending-rules
+    [[ ! -e $pending && ! -L $pending ]] || die '已有待恢复规则事务。'
     relay_txn=$(mktemp -d "$relay_conf/.txn.XXXXXX")
-    cp -- "$relay_conf/rules.tsv" "$relay_txn/rules.prev"
-    cp -- "$relay_conf/config.toml" "$relay_txn/config.prev"
+    relay_snapshot "$relay_txn" "$relay_conf/rules.tsv" rules.prev
+    relay_snapshot "$relay_txn" "$relay_conf/config.toml" config.prev
+    relay_snapshot "$relay_txn" "$relay_conf/rules.previous" history.prev
     relay_render "$candidate" >"$relay_txn/config.new"
-    old_count=$(relay_count "$relay_txn/rules.prev")
+    if [[ -f $relay_txn/rules.prev ]] && (relay_validate "$relay_txn/rules.prev") >/dev/null 2>&1; then
+        old_count=$(relay_count "$relay_txn/rules.prev")
+    fi
     new_count=$(relay_count "$candidate")
-    relay_was_active=no; if relay_active; then relay_was_active=yes; fi
-    relay_was_boot=$(relay_boot_state)
+    relay_snapshot_state "$relay_txn"
     if cmp -s "$relay_txn/config.new" "$relay_txn/config.prev"; then changed=no; fi
-    if [[ $changed == yes && $relay_was_active == yes ]]; then
+    if [[ $changed == yes && -f $relay_txn/resume ]] && (( old_count >= 0 )); then
         relay_ports "$candidate" new || die '新增监听端口冲突，原中转保持运行。'
     fi
+    # Prepare all replacement files before the live transaction is published.
+    install -m 0640 -g "$relay_name" "$relay_txn/config.new" "$relay_txn/config.live"
+    install -m 0600 "$candidate" "$relay_txn/rules.live"
+    if [[ -f $relay_txn/rules.prev ]] && ! cmp -s "$candidate" "$relay_txn/rules.prev"; then
+        install -m 0600 "$relay_txn/rules.prev" "$relay_txn/history.live"
+    fi
+    mv -T -- "$relay_txn" "$pending"
+    relay_txn=$pending
     relay_tx_started=1
     if [[ $changed == yes ]]; then
-        if [[ $relay_was_active == yes ]]; then
-            printf '仅重启 Realm，会短暂断开中转连接。\n'
-            relay_control stop || die '无法停止中转，操作取消。'
-        fi
-        relay_ports "$candidate" free || die '端口冲突，未应用新规则。'
-        install -m 0640 -g "$relay_name" "$relay_txn/config.new" "$relay_txn/config.live"
+        if [[ -f $relay_txn/resume ]]; then printf '仅重启 Realm，会短暂断开中转连接。\n'; fi
+        relay_stop_barrier || die '不能确认中转已停止，操作取消。'
+        relay_ports "$relay_txn/rules.live" free || die '端口冲突，未应用新规则。'
         mv -fT -- "$relay_txn/config.live" "$relay_conf/config.toml"
         if (( new_count == 0 )); then
             relay_boot off || die '无法关闭空规则服务的自启。'
-        elif [[ $relay_was_active == yes ]] || (( old_count == 0 )); then
-            relay_start_checked "$candidate" || die '新规则未通过监听检查。'
+        elif [[ -f $relay_txn/resume ]] || (( old_count == 0 )); then
+            relay_start_checked "$relay_txn/rules.live" || die '新规则未通过监听检查。'
             if (( old_count == 0 )); then relay_boot on || die '无法设置中转自启。'; fi
         fi
     fi
-    if ! cmp -s "$candidate" "$relay_txn/rules.prev"; then
-        install -m 0600 "$relay_txn/rules.prev" "$relay_txn/history"
-        mv -fT -- "$relay_txn/history" "$relay_conf/rules.previous"
+    if [[ -f $relay_txn/history.live ]]; then
+        mv -fT -- "$relay_txn/history.live" "$relay_conf/rules.previous"
     fi
-    install -m 0600 "$candidate" "$relay_txn/rules.live"
     mv -fT -- "$relay_txn/rules.live" "$relay_conf/rules.tsv"
-    relay_tx_started=0
-    rm -rf -- "$relay_txn"; relay_txn=
+    relay_render "$relay_conf/rules.tsv" | cmp -s - "$relay_conf/config.toml" || die '新规则与生成配置不一致。'
+    relay_finish_txn "$pending" || die '无法完成规则事务。'
+    relay_tx_started=0; relay_txn=
     printf '规则已保存（%s 条启用）。\n' "$new_count"
 }
 relay_change_rule() {
@@ -650,30 +870,38 @@ relay_upgrade() {
     relay_replace_binary "$relay_work/new"
 }
 relay_replace_binary() {
-    local next=$1
-    relay_bin_prev=$relay_work/installed.prev
-    cp -p -- "$relay_app/realm" "$relay_bin_prev"
-    relay_bin_active=no; if relay_active; then relay_bin_active=yes; fi
+    local next=$1 pending=$relay_app/.pending-binary
+    [[ ! -e $pending && ! -L $pending ]] || die '已有待恢复二进制事务。'
+    relay_bin_txn=$(mktemp -d "$relay_app/.binary.XXXXXX")
+    relay_snapshot "$relay_bin_txn" "$relay_app/realm" installed.prev
+    relay_snapshot "$relay_bin_txn" "$relay_app/realm.previous" history.prev
+    relay_snapshot_state "$relay_bin_txn"
+    install -m 0755 "$next" "$relay_bin_txn/live"
+    install -m 0755 "$relay_bin_txn/installed.prev" "$relay_bin_txn/history.live"
+    mv -T -- "$relay_bin_txn" "$pending"
+    relay_bin_txn=$pending
     relay_bin_tx=1
-    if [[ $relay_bin_active == yes ]]; then relay_control stop || die 'Realm 停止失败。'; fi
-    install -m 0755 "$next" "$relay_work/live"
-    mv -fT -- "$relay_work/live" "$relay_app/realm"
-    if [[ $relay_bin_active == yes ]]; then relay_start_checked "$relay_conf/rules.tsv" || die '新二进制启动失败。'; fi
-    install -m 0755 "$relay_bin_prev" "$relay_app/realm.previous"
-    relay_bin_tx=0
+    relay_stop_barrier || die '不能确认 Realm 已停止。'
+    mv -fT -- "$pending/live" "$relay_app/realm"
+    if [[ -f $pending/resume ]]; then relay_start_checked "$relay_conf/rules.tsv" || die '新二进制启动失败。'; fi
+    mv -fT -- "$pending/history.live" "$relay_app/realm.previous"
     "$relay_app/realm" --version
+    relay_finish_txn "$pending" || die '无法完成二进制事务。'
+    relay_bin_tx=0; relay_bin_txn=
 }
 relay_cleanup() {
     local rc=$?
     trap - EXIT
     set +e
-    if (( relay_tx_started )); then relay_restore_txn; fi
+    if (( relay_tx_started )); then
+        [[ -d $relay_txn ]] && relay_restore_txn "$relay_txn" rules
+    elif [[ -n $relay_txn ]]; then
+        rm -rf -- "$relay_txn"
+    fi
     if (( relay_bin_tx )); then
-        relay_control stop >/dev/null 2>&1 || true
-        install -m 0755 "$relay_bin_prev" "$relay_work/restore"
-        mv -fT -- "$relay_work/restore" "$relay_app/realm"
-        if [[ $relay_bin_active == yes ]]; then relay_start_checked "$relay_conf/rules.tsv" || warn '旧二进制恢复后未启动。'; fi
-        warn '已尝试恢复旧二进制。'
+        [[ -d $relay_bin_txn ]] && relay_restore_txn "$relay_bin_txn" binary
+    elif [[ -n ${relay_bin_txn:-} ]]; then
+        rm -rf -- "$relay_bin_txn"
     fi
     if (( relay_installing )); then
         if (( relay_unit_created )); then relay_control stop >/dev/null 2>&1 || true; relay_remove_unit; fi
@@ -681,7 +909,6 @@ relay_cleanup() {
         if (( relay_account )); then relay_delete_account; elif (( relay_group )); then delgroup "$relay_name"; fi
         warn '已清理本次失败的安装。'
     fi
-    [[ -z $relay_txn ]] || rm -rf -- "$relay_txn"
     [[ -z $relay_work ]] || rm -rf -- "$relay_work"
     exit "$rc"
 }
@@ -796,6 +1023,17 @@ relay_menu() {
         back=退出
     fi
     while true; do
+        if ! relay_installed && relay_identity; then
+            ui_info=('Realm 安装文件不完整；诊断与恢复可用')
+            ui_menu relay_repair 'Realm 恢复' "$back" '1|状态' '2|日志' '3|停止' '4|修复生成配置' '5|回滚规则'
+            case "$ui_choice" in
+                1) relay_menu_run status ;; 2) relay_menu_run logs ;;
+                3) if ui_confirm '停止 Realm' '将断开中转连接'; then relay_menu_run stop; fi ;;
+                4) relay_menu_run repair ;; 5) relay_menu_run rollback ;;
+                0) if [[ $context == home ]]; then exit 0; fi; return 0 ;;
+            esac
+            continue
+        fi
         if ! relay_installed; then
             if [[ $context == home ]]; then return 0; fi
             ui_info=("Realm 未安装    $relay_init")
@@ -865,7 +1103,7 @@ relay_paths() {
 }
 
 relay_main() {
-    local action=${1:-menu} dep mode
+    local action=${1:-menu} dep mode rc
     if (( $# )); then shift; fi
     case "$action" in help|--help|-h) relay_help; return ;; prepare-cache)
         [[ $# -ge 1 && $# -le 2 && -n $1 ]] || die 'prepare-cache 需要目录和可选架构。'
@@ -884,17 +1122,19 @@ relay_main() {
     fi
     case "$action" in
         status) [[ $# == 0 ]] || die 'status 无参数。'; relay_status; return ;;
-        list) [[ $# == 0 ]] || die 'list 无参数。'; relay_installed || die '请先安装 Realm。'; relay_list; return ;;
+        list) [[ $# == 0 ]] || die 'list 无参数。'; relay_identity && relay_owned_dir "$relay_conf" && relay_owned_file "$relay_conf/rules.tsv" || die '规则文件缺失或不是本脚本安装。'; relay_list; return ;;
     esac
     (( EUID == 0 )) || die '安装与修改中转需要 root。'
     [[ $relay_init != unknown ]] || die '需要运行中的 systemd、OpenRC（supervise-daemon）、runit 或 Debian 风格 SysVinit。'
-    for dep in ss flock sha256sum tar gzip install getent timeout; do
+    local -a deps=(flock stat)
+    case "$action" in stop|logs) ;; *) deps+=(ss sha256sum tar gzip install getent timeout) ;; esac
+    for dep in "${deps[@]}"; do
         command -v "$dep" >/dev/null || die "缺少 $dep。Debian/Ubuntu 可安装 iproute2 util-linux coreutils tar gzip；Alpine 可安装 iproute2 util-linux coreutils tar gzip。"
     done
     mkdir -p /run/lock
     exec 9>/run/lock/mzn-relay.lock
     flock -n 9 || die '已有中转维护操作正在运行。'
-    relay_work=; relay_txn=; relay_tx_started=0; relay_bin_tx=0
+    relay_work=; relay_txn=; relay_bin_txn=; relay_tx_started=0; relay_bin_tx=0
     relay_installing=0; relay_account=0; relay_group=0; relay_unit_created=0
     trap relay_cleanup EXIT
     trap 'exit 130' INT
@@ -903,10 +1143,44 @@ relay_main() {
         [[ $# -le 1 ]] || die 'install 只接受可选缓存目录。'
         relay_install "${1:-}"; return
     fi
-    relay_installed || die '未检测到完整的本脚本安装；请先安装或检查现有文件。'
+    relay_identity || die '未确认本脚本安装身份；请检查现有文件。'
     case "$action" in
-        stop|logs|backup|uninstall|rollback) ;;
-        *) relay_validate "$relay_conf/rules.tsv" ;;
+        stop)
+            [[ $# == 0 ]] || die 'stop 无参数。'
+            relay_keep_stopped
+            relay_stop_barrier || die '不能确认中转已停止。'
+            return 0 ;;
+        logs)
+            [[ $# == 0 ]] || die 'logs 无参数。'
+            if [[ $relay_init == systemd ]]; then journalctl -u "$relay_name.service" -n 60 --no-pager
+            else
+                relay_owned_dir "$relay_state" && [[ -f $relay_state/relay.log && ! -L $relay_state/relay.log ]] ||
+                    die '中转日志文件缺失或路径不安全。'
+                tail -n 60 "$relay_state/relay.log"
+            fi
+            return ;;
+        backup) [[ $# == 0 ]] || die 'backup 无参数。'; relay_pending_warning; relay_backup; return ;;
+        check) relay_pending_warning ;;
+        add|edit|enable|disable|remove|dns|start|restart|autostart|upgrade|rollback-binary|uninstall|rollback|repair)
+            relay_owned_dir "$relay_conf" && relay_owned_dir "$relay_state" ||
+                die '中转配置或状态目录不安全。'
+            if [[ $action != repair ]] && relay_has_pending; then
+                die '存在待恢复事务；请确认后使用 --relay repair。'
+            fi ;;
+        *) die '未知中转操作：请使用 --relay help。' ;;
+    esac
+    case "$action" in
+        repair) ;; # Confirm before recovery/validation of potentially interrupted live files.
+        rollback)
+            relay_owned_file "$relay_app/realm" && [[ -x $relay_app/realm ]] &&
+                relay_file_or_absent "$relay_conf/rules.tsv" && relay_file_or_absent "$relay_conf/config.toml" ||
+                die '恢复所需安装标识、目录或二进制不完整。' ;;
+        uninstall) relay_installed || die '未检测到完整的本脚本安装。' ;;
+        edit|remove|disable)
+            relay_installed || die '安装文件不完整；可使用 stop、logs、repair 或 rollback。'
+            relay_validate "$relay_conf/rules.tsv" legacy ;;
+        *) relay_installed || die '安装文件不完整；可使用 stop、logs、repair 或 rollback。'
+           relay_validate "$relay_conf/rules.tsv" ;;
     esac
     case "$action" in
         add|edit|enable|disable|remove|dns|start|restart|autostart|upgrade|rollback-binary)
@@ -929,30 +1203,34 @@ relay_main() {
         check) [[ $# -le 1 ]] || die 'check 只接受可选规则名。'; relay_check "$@" ;;
         start|restart)
             [[ $# == 0 ]] || die '此操作无参数。'
-            if relay_active; then
-                if [[ $action == start ]]; then relay_wait "$relay_conf/rules.tsv" || die '服务运行但监听检查失败。'; return; fi
-                relay_control stop || die '中转停止失败。'
+            if [[ $action == start ]]; then
+                if relay_running_intent; then
+                    relay_wait "$relay_conf/rules.tsv" || die '服务运行或启动中，但监听检查失败。'
+                    return
+                else
+                    rc=$?; (( rc == 1 )) || die '无法确认当前中转状态。'
+                fi
             fi
-            if ! relay_start_checked "$relay_conf/rules.tsv"; then relay_control stop || true; die '中转启动或监听检查失败。'; fi ;;
-        stop) [[ $# == 0 ]] || die 'stop 无参数。'; relay_control stop ;;
+            relay_stop_barrier || die '不能确认中转已停止。'
+            if ! relay_start_checked "$relay_conf/rules.tsv"; then relay_stop_barrier || warn '未能确认中转停止。'; die '中转启动或监听检查失败。'; fi ;;
         autostart)
             [[ $# == 1 && ( $1 == on || $1 == off ) ]] || die 'autostart 需要 on/off。'
             if [[ $1 == on ]] && (( $(relay_count "$relay_conf/rules.tsv") == 0 )); then die '没有启用的规则，无法开启自启。'; fi
             relay_boot "$1" || die '未通过自启状态检查。' ;;
-        logs)
-            [[ $# == 0 ]] || die 'logs 无参数。'
-            if [[ $relay_init == systemd ]]; then journalctl -u "$relay_name.service" -n 60 --no-pager
-            else tail -n 60 "$relay_state/relay.log"; fi ;;
-        backup) [[ $# == 0 ]] || die 'backup 无参数。'; relay_backup ;;
         rollback)
             [[ $# == 0 ]] || die 'rollback 无参数。'
-            [[ -f $relay_conf/rules.previous && ! -L $relay_conf/rules.previous ]] || die '没有上一份规则。'
+            relay_owned_file "$relay_conf/rules.previous" || die '没有上一份规则。'
             relay_work=$(mktemp -d "$relay_conf/.edit.XXXXXX")
             cp -- "$relay_conf/rules.previous" "$relay_work/candidate"
             relay_apply "$relay_work/candidate" ;;
         repair)
             [[ $# == 0 && -t 0 ]] || die '修复须在交互式终端确认。'
-            if relay_confirm '备份并按当前规则重新生成 Realm 配置？仅重启 Realm。'; then
+            if relay_confirm '恢复待处理的旧事务（如有），备份并按当前规则重建配置？仅操作 Realm。'; then
+                relay_recover_pending
+                relay_owned_file "$relay_app/realm" && [[ -x $relay_app/realm ]] &&
+                    relay_owned_file "$relay_conf/rules.tsv" && relay_file_or_absent "$relay_conf/config.toml" ||
+                    die '恢复所需二进制、规则或生成配置不完整；规则缺失时可从可信上一份规则回滚。'
+                relay_validate "$relay_conf/rules.tsv"
                 relay_backup
                 relay_work=$(mktemp -d "$relay_conf/.edit.XXXXXX")
                 cp -- "$relay_conf/rules.tsv" "$relay_work/candidate"
@@ -970,8 +1248,7 @@ relay_main() {
             [[ $# == 0 && -t 0 ]] || die '卸载需要交互式终端确认。'
             if relay_confirm '备份配置并卸载本工具安装的 Realm？不会修改 Node。'; then
                 relay_backup
-                relay_control stop || die 'Realm 停止失败，保留文件。'
-                ! relay_active || die 'Realm 仍在运行，保留文件。'
+                relay_stop_barrier || die '不能确认 Realm 已停止，保留文件。'
                 relay_boot off || die '不能关闭开机自启，保留文件。'
                 relay_remove_unit
                 rm -rf -- "$relay_app" "$relay_conf" "$relay_state"
