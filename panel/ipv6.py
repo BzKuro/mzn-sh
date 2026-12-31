@@ -320,12 +320,76 @@ def write_unit(path, text, new=False):
             tmp.unlink(missing_ok=True)
 
 
-def backup(item):
+def backup(item, active=None, boot=None):
     BACKUPS.mkdir(mode=0o700, parents=True, exist_ok=True)
     dest = Path(tempfile.mkdtemp(dir=BACKUPS, prefix=datetime.datetime.now().strftime("%Y%m%d-%H%M%S-")))
     for path in item.paths():
         (dest / path.name).write_text(read_unit(path), encoding="utf-8")
+    if active is not None and boot is not None:
+        (dest / "state.json").write_text(json.dumps(
+            {"active_sockets": active, "enabled_sockets": boot}, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8")
     print("已备份原单元到", dest)
+    return dest
+
+
+def recover_steps():
+    errors = []
+
+    def attempt(label, operation):
+        try:
+            return operation()
+        except Exception as exc:
+            errors.append("{}：{}".format(label, exc))
+            return None
+
+    return errors, attempt
+
+
+def report_recovery(errors, active, boot, dest, verified):
+    print("原运行 socket：", " ".join(active) or "无")
+    print("原自启 socket：", " ".join(boot) or "无")
+    if dest:
+        print("恢复资料：", dest)
+    if verified:
+        print("已核对原单元文件、监听与自启状态一致。")
+    else:
+        print("未能确认完整恢复，请先检查原单元和监听状态。")
+    if errors:
+        print("恢复过程异常：")
+        for error in errors:
+            print("  ", error)
+
+
+def restore_change(item, action, active, boot, dest):
+    errors, attempt = recover_steps()
+    adopting = action == "adopt"
+    if not adopting:
+        # An aggregated systemctl command can succeed for one instance and
+        # fail for another. Each independent recovery step must still run.
+        for unit in item.instances() + item.instances("service"):
+            attempt("停止 " + unit, lambda unit=unit: ctl("stop", unit))
+    if action in ("edit", "delete", "adopt"):
+        for path, body in zip(item.paths(), item.render()):
+            attempt("恢复 " + path.name, lambda path=path, body=body: write_unit(path, body))
+        attempt("重新加载单元", lambda: ctl("daemon-reload"))
+    if not adopting:
+        for unit in item.instances():
+            attempt("取消自启 " + unit, lambda unit=unit: ctl("disable", unit))
+        for unit in boot:
+            attempt("恢复自启 " + unit, lambda unit=unit: ctl("enable", unit))
+        for unit in active:
+            attempt("恢复监听 " + unit, lambda unit=unit: ctl("start", unit))
+
+    def verify_state():
+        actual_active, actual_boot = state(item)
+        require(set(actual_active) == set(active) and set(actual_boot) == set(boot),
+                "原运行/自启状态未完全恢复。当前：{} / {}".format(actual_active, actual_boot))
+        require(tuple(read_unit(path) for path in item.paths()) == item.render(), "原单元内容未恢复。")
+        return True
+
+    verified = attempt("恢复状态复核", verify_state)
+    report_recovery(errors, active, boot, dest, verified)
 
 
 def enable(item, expected):
@@ -357,13 +421,30 @@ def add(item):
             attempted = True
             enable(item, expected)
         except BaseException:
+            errors, attempt = recover_steps()
             if attempted:
-                ctl("disable", "--now", *item.instances(), check=False)
-                ctl("stop", *item.instances("service"), check=False)
-            for path in created:
-                path.unlink(missing_ok=True)
-            ctl("daemon-reload")
-            print("已撤销本次新增。")
+                for unit in item.instances():
+                    attempt("取消自启 " + unit, lambda unit=unit: ctl("disable", unit))
+                for unit in item.instances() + item.instances("service"):
+                    attempt("停止 " + unit, lambda unit=unit: ctl("stop", unit))
+
+                def verify_stopped():
+                    active, boot = state(item)
+                    require(not active and not boot, "新增监听仍在运行或自启。")
+
+                attempt("撤销状态复核", verify_stopped)
+            # If a stop/disable cannot be verified, retain the templates so
+            # the operator can identify and stop the remaining instances.
+            if not errors:
+                for path in created:
+                    attempt("删除 " + path.name, lambda path=path: path.unlink(missing_ok=True))
+                attempt("重新加载单元", lambda: ctl("daemon-reload"))
+            if errors:
+                print("未能完整撤销；请检查新增单元", " ".join(item.instances()))
+                for error in errors:
+                    print("  ", error)
+            else:
+                print("已撤销本次新增。")
             raise
     print("已创建转发并设置开机自启。")
     details(item)
@@ -394,8 +475,9 @@ def change(item, action, target=None):
         active, boot = state(item)
         if adopting or action == "edit":
             require(len(active) != 1, "只有一路在运行。请先检查两路 socket。")
+        dest = None
         if action in ("edit", "delete", "adopt"):
-            backup(item)
+            dest = backup(item, active, boot)
         sock, service = item.paths()
         try:
             if adopting:
@@ -421,19 +503,7 @@ def change(item, action, target=None):
                 raise Problem("未知操作。")
         except BaseException:
             print("操作遇到错误，正在恢复原配置。")
-            if not adopting and sock.exists() and service.exists():
-                stop(item)
-            if action in ("edit", "delete", "adopt"):
-                for p, body in zip(item.paths(), item.render()):
-                    write_unit(p, body)
-                ctl("daemon-reload")
-            if not adopting:
-                ctl("disable", *item.instances())
-                if boot:
-                    ctl("enable", *boot)
-                if active:
-                    ctl("start", *active)
-            print("已恢复原配置和监听状态。")
+            restore_change(item, action, active, boot, dest)
             raise
     print({"adopt": "旧模板已接管，原有监听保持不变。", "edit": "已修改转发目标，请同步核对 Hosts。",
            "on": "转发和自启已开启。", "off": "转发和自启已关闭。", "delete": "已移除该转发。"}[action])

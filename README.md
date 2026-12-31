@@ -95,7 +95,7 @@ sh mzn-panel.sh --plain
 1. 先按 `2` 检查机器资源和下载连通性。指定本地缓存时会预先核对现有 Node、Xray 安装包的 SHA-256，损坏时会列出文件名并停止预检。纯 IPv6 的 LXC 可按 `3` 选择 IPv6，并核对 LXC 模式。该模式限制 Xray 的 Go 并行度并跳过宿主机层面的 Swap 和 BBR 配置。
 2. 按 `1` 开始。默认管理端口是 TCP 62050（REST）和 62051（Xray API）。入站 Tag 留空会使用面板下发的全部入站。
 3. 从 Marzban 面板「节点设置 → 添加节点 → 显示证书」复制完整的证书 PEM，按提示粘贴或填写证书文件路径。请勿上传面板私钥。
-4. 确认安装并等待本机 REST/TLS 检查。面板添加节点时选 REST，填写相同的两个端口。面板下发配置后，Xray 才会开始监听 API 和代理入站。
+4. 确认安装并等待本机 REST/TLS 检查（固定服务端证书与明确拒绝无客户端证书的请求）。面板添加节点时选 REST，填写相同的两个端口。面板下发配置后，Xray 才会开始监听 API 和代理入站。
 
 **管理端口应仅允许面板实际出口 IP 访问。** 请在服务商安全组和系统防火墙中限制来源，并按需要放行代理入站。首次安装使用 Marzban Node `v0.5.2` 和 [Xray](https://github.com/XTLS/Xray-core) `v26.10.31`。
 
@@ -172,7 +172,7 @@ python3 tools/build.py --standalone ../dist/mzn.sh
 
 ### 本地回归测试
 
-在未部署 Node 和 Realm 的 Linux 测试环境运行。开发机需要 Python 3.11+，终端交互测试另需 `pexpect`。Node 和 Realm 的菜单本身仅使用 Bash 和常见系统命令。下面的测试使用临时文件和回环端口，不安装服务。
+在未部署 Node 和 Realm 的 Linux 测试环境运行。开发机需要 Python 3.11+ 和 OpenSSL，终端交互测试另需 `pexpect`。Node 和 Realm 的菜单本身仅使用 Bash 和常见系统命令。下面的测试使用临时文件和回环端口，不安装服务。
 
 ```sh
 python3 tools/test-menu.py

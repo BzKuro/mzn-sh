@@ -268,7 +268,7 @@ main_menu() {
     if [[ $relay_brief != 未安装 && ${auto_home:-0} == 1 ]] && (( EUID == 0 )) && ! managed_install; then
         mzn_load relay
         relay_paths
-        if relay_installed; then relay_menu home; fi
+        if relay_identity; then relay_menu home; fi
     fi
     while true; do
         if (( ! ui_full )); then show_machine; else detect_resources; fi

@@ -6,30 +6,107 @@ probe_tls() {
         ::) host=::1 ;;
     esac
     "$app_dir/venv/bin/python" - "$host" "$service_port" "$conf_dir/node.pem" <<'PY'
-import socket
+import os
+import re
+import selectors
 import ssl
+import subprocess
 import sys
+import time
 
-host, port, cert = sys.argv[1], int(sys.argv[2]), sys.argv[3]
-context = ssl.create_default_context(cafile=cert)
-# node.pem is the exact locally pinned server certificate, a self-signed leaf.
-context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
-with socket.create_connection((host, port), timeout=4) as tcp:
-    try:
-        with context.wrap_socket(tcp, server_hostname="Gozargah") as tls:
+host, port, cert = sys.argv[1:]
+endpoint = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+# s_client's decoded trace lets us authenticate the server even when TLS 1.2
+# aborts its handshake before Python's SSLSocket.getpeercert() is available.
+cmd = ["openssl", "s_client", "-connect", endpoint, "-servername", "Gozargah",
+       "-CAfile", cert, "-partial_chain", "-verify_return_error",
+       "-verify_hostname", "Gozargah", "-showcerts", "-msg", "-ign_eof"]
+with open(cert, encoding="ascii") as source:
+    pinned = ssl.PEM_cert_to_DER_cert(source.read())
+
+def trace():
+    # Keep decoded handshake records on a separate pipe: an anonymous HTTP
+    # response must never be able to forge a line of the TLS transcript.
+    read_fd, write_fd = os.pipe()
+    expires = time.monotonic() + 6
+    buffers = [bytearray(), bytearray()]
+    with os.fdopen(read_fd, "rb") as wire:
+        try:
+            proc = subprocess.Popen(cmd + ["-msgfile", f"/proc/self/fd/{write_fd}"],
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, pass_fds=(write_fd,),
+                                    env=dict(os.environ, LC_ALL="C"))
+        finally:
+            os.close(write_fd)
+        with proc:
             try:
-                tls.sendall(b"GET / HTTP/1.1\r\nHost: Gozargah\r\nConnection: close\r\n\r\n")
-                if tls.recv(1) == b"":
-                    sys.exit(0)
-            except (BrokenPipeError, ConnectionResetError):
-                # With TLS 1.3 the server can reject the client after the
-                # client has verified the server certificate.
-                sys.exit(0)
-    except ssl.SSLError as error:
-        if error.reason in {"TLSV13_ALERT_CERTIFICATE_REQUIRED", "SSLV3_ALERT_HANDSHAKE_FAILURE"}:
-            sys.exit(0)
-        raise
-    raise SystemExit("节点未按预期拒绝无客户端证书的 HTTPS 请求")
+                try:
+                    proc.stdin.write(b"GET / HTTP/1.1\r\nHost: Gozargah\r\nConnection: close\r\n\r\n")
+                    proc.stdin.close()
+                except BrokenPipeError:
+                    pass
+                with selectors.DefaultSelector() as sel:
+                    sel.register(proc.stdout, selectors.EVENT_READ, 0)
+                    sel.register(wire, selectors.EVENT_READ, 1)
+                    while sel.get_map():
+                        remaining = expires - time.monotonic()
+                        if remaining <= 0:
+                            raise RuntimeError("TLS 检查超时")
+                        events = sel.select(remaining)
+                        if not events:
+                            raise RuntimeError("TLS 检查超时")
+                        for event, _ in events:
+                            chunk = os.read(event.fd, 8192)
+                            if not chunk:
+                                sel.unregister(event.fileobj)
+                                continue
+                            buffers[event.data].extend(chunk)
+                            if sum(map(len, buffers)) > 128 * 1024:
+                                raise RuntimeError("TLS 检查输出异常")
+                code = proc.wait(timeout=max(0.1, expires - time.monotonic()))
+                return (code, *(value.decode("utf-8", errors="replace") for value in buffers))
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+
+code, result, wire = trace()
+# A default "verify return code 0" without a verified certificate is not proof.
+if (not re.search(r"^\s*verify return:1\s*$", result, re.M)
+        or not re.search(r"^\s*Verify return code: 0 \(ok\)\s*$", result, re.M)):
+    raise SystemExit("节点服务端证书未通过固定证书与主机名校验")
+
+def leaf_from_trace(match, version):
+    # Parse the first DER certificate from the actual incoming Certificate
+    # message, not from s_client's ordinary output (which includes HTTP data).
+    data = re.match(r"\n(?:[ \t]+[0-9a-fA-F]{2}(?: [0-9a-fA-F]{2})*[ \t]*\n)+",
+                    wire[match.end():])
+    if not data:
+        return b""
+    raw = bytes.fromhex(data[0])
+    if len(raw) < 7 or raw[0] != 0x0b or int.from_bytes(raw[1:4], "big") != len(raw)-4:
+        return b""
+    pos = 4 if version == "1.2" else 5+raw[4]
+    if pos+6 > len(raw) or int.from_bytes(raw[pos:pos+3], "big") != len(raw)-pos-3:
+        return b""
+    size = int.from_bytes(raw[pos+3:pos+6], "big")
+    if size <= 0 or pos+6+size > len(raw):
+        return b""
+    return raw[pos+6:pos+6+size]
+# A generic handshake failure is meaningful only after the authentic server
+# requested the certificate and our client actually sent an empty list.
+for version, empty, alert in (("1.2", "0b 00 00 03 00 00 00", "handshake_failure"),
+                              ("1.3", "0b 00 00 04 00 00 00 00", "certificate_required")):
+    v = re.escape(version)
+    request = re.search(rf"^<<< TLS {v}, Handshake \[length [0-9a-fA-F]+\], CertificateRequest[ \t]*$", wire, re.M)
+    server_cert = re.search(rf"^<<< TLS {v}, Handshake \[length [0-9a-fA-F]+\], Certificate[ \t]*$", wire, re.M)
+    client = re.search(rf"^>>> TLS {v}, Handshake \[length [0-9a-fA-F]+\], Certificate[ \t]*\n[ \t]+{empty}[ \t]*$", wire, re.M)
+    fatal = re.search(rf"^<<< TLS {v}, Alert \[length 0002\], fatal {alert}[ \t]*$", wire, re.M)
+    if (code != 0 and request and server_cert and client and fatal
+            and leaf_from_trace(server_cert, version) == pinned
+            and max(request.start(), server_cert.start()) < client.start() < fatal.start()
+            and not re.search(r"^<<< .*Alert .*fatal ", wire[:client.start()], re.M)):
+        sys.exit(0)
+raise SystemExit("节点未明确拒绝无客户端证书的 TLS 请求")
 PY
 }
 
